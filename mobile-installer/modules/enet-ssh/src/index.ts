@@ -133,17 +133,10 @@ export interface VendorLaunchResult {
   detail: string;
 }
 
-export interface GitHubRepoSettings {
-  repoSlug: string;
-  token: string;
-  hasToken: boolean;
-}
-
 export interface GitHubReleaseAsset {
   id: number;
   name: string;
   size: number;
-  apiUrl: string;
   browserDownloadUrl: string;
   isDownloaded: boolean;
   localPath: string;
@@ -164,7 +157,6 @@ export interface LocalCachedPackage {
   assetName: string;
   tagName: string;
   releaseName: string;
-  repoSlug: string;
   size: number;
   sha256: string;
   downloadedAt: number;
@@ -178,20 +170,12 @@ interface EnetSshNativeModule {
   startCarLifeWirelessBridge(huIp: string, killFirst: boolean): Promise<CarLifeBridgeStartResult>;
   stopCarLifeWirelessBridge(): Promise<{ stopped: boolean; detail: string }>;
   launchVendorCarAppOnly(killFirst: boolean): Promise<VendorLaunchResult>;
-  getGitHubRepoSettings(): Promise<GitHubRepoSettings>;
-  saveGitHubRepoSettings(
-    repoSlug: string,
-    token: string
-  ): Promise<{ saved: boolean; repoSlug: string; hasToken: boolean }>;
-  fetchGitHubReleases(repoSlug: string, token: string): Promise<GitHubReleaseItem[]>;
+  fetchGitHubReleases(): Promise<GitHubReleaseItem[]>;
   downloadGitHubReleaseAsset(
-    repoSlug: string,
     tagName: string,
     releaseName: string,
     assetName: string,
-    apiUrl: string,
-    browserDownloadUrl: string,
-    token: string
+    browserDownloadUrl: string
   ): Promise<LocalCachedPackage & { downloaded: boolean }>;
   listLocalPackages(): Promise<LocalCachedPackage[]>;
   deleteLocalPackage(localPath: string): Promise<boolean>;
@@ -308,41 +292,21 @@ export function launchVendorCarAppOnly(killFirst = false): Promise<VendorLaunchR
   return ensureModule().launchVendorCarAppOnly(killFirst);
 }
 
-export function getGitHubRepoSettings(): Promise<GitHubRepoSettings> {
-  return ensureModule().getGitHubRepoSettings();
-}
-
-export function saveGitHubRepoSettings(
-  repoSlug: string,
-  token: string
-): Promise<{ saved: boolean; repoSlug: string; hasToken: boolean }> {
-  return ensureModule().saveGitHubRepoSettings(repoSlug, token);
-}
-
-export function fetchGitHubReleases(
-  repoSlug: string,
-  token: string
-): Promise<GitHubReleaseItem[]> {
-  return ensureModule().fetchGitHubReleases(repoSlug, token);
+export function fetchGitHubReleases(): Promise<GitHubReleaseItem[]> {
+  return ensureModule().fetchGitHubReleases();
 }
 
 export function downloadGitHubReleaseAsset(
-  repoSlug: string,
   tagName: string,
   releaseName: string,
   assetName: string,
-  apiUrl: string,
-  browserDownloadUrl: string,
-  token: string
+  browserDownloadUrl: string
 ): Promise<LocalCachedPackage & { downloaded: boolean }> {
   return ensureModule().downloadGitHubReleaseAsset(
-    repoSlug,
     tagName,
     releaseName,
     assetName,
-    apiUrl,
-    browserDownloadUrl,
-    token
+    browserDownloadUrl
   );
 }
 

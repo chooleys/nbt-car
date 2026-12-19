@@ -26,12 +26,10 @@ import {
   fetchGitHubReleases,
   getBundledPayloadInfo,
   getCarLifeBridgeStatus,
-  getGitHubRepoSettings,
   getOrCreateAppSshKey,
   launchVendorCarAppOnly,
   listLocalPackages,
   openNetworkSettings,
-  saveGitHubRepoSettings,
   startCarLifeWirelessBridge,
   stopCarLifeWirelessBridge,
   uploadBundleFilesOverEnet,
@@ -134,16 +132,13 @@ function InstallerScreen() {
   const [configText, setConfigText] = useState(DEFAULT_CARLINK_INI);
   const [wirelessHuIp, setWirelessHuIp] = useState('');
   const [bridgeStatus, setBridgeStatus] = useState<CarLifeBridgeStatus | null>(null);
-  const [repoSlug, setRepoSlug] = useState('chooleys/nbt-car');
-  const [repoToken, setRepoToken] = useState('');
-  const [showRepoToken, setShowRepoToken] = useState(false);
   const [fetchingReleases, setFetchingReleases] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState('');
   const [releases, setReleases] = useState<GitHubReleaseItem[]>([]);
   const [localPackages, setLocalPackages] = useState<LocalCachedPackage[]>([]);
   const [selectedLocalPkgPath, setSelectedLocalPkgPath] = useState('');
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v0.8.0）：支持私有 GitHub 在线选包与提前离线下载、零硬件纯无线 OPPO Car+（CarLife+ 7通道）、原车硬解（图层1283）与 ID6 菜单插件！`,
+    `[${localTimeStr()}] 已就绪（v0.8.0）：支持在线选择车机包与提前离线下载（chooleys/nbt-car）、零硬件纯无线 OPPO Car+（CarLife+ 7通道）、原车硬解（图层1283）与 ID6 菜单插件！`,
   ]);
 
   const appendLog = (line: string) => {
@@ -194,19 +189,22 @@ function InstallerScreen() {
       })
       .catch(() => {});
 
-    getGitHubRepoSettings()
-      .then((cfg) => {
-        if (cfg.repoSlug) setRepoSlug(cfg.repoSlug);
-        if (cfg.token) setRepoToken(cfg.token);
-      })
-      .catch(() => {});
-
     listLocalPackages()
       .then((list) => {
         setLocalPackages(list);
         if (list.length > 0) {
           setSelectedLocalPkgPath(list[0].localPath);
           appendLog(`发现 ${list.length} 个已提前下载的离线车机包（最新：${list[0].tagName}）。`);
+        }
+      })
+      .catch(() => {});
+
+    // 启动时静默检查一次在线车机包（地库断网时自动跳过，不影响离线使用）
+    fetchGitHubReleases()
+      .then((list) => {
+        if (list.length > 0) {
+          setReleases(list);
+          appendLog(`已同步在线车机包版本（共 ${list.length} 个），可直接点击提前下载到本地。`);
         }
       })
       .catch(() => {});
@@ -260,21 +258,12 @@ function InstallerScreen() {
     }
   };
 
-  // 保存私有 GitHub 仓库配置并刷新在线车机包版本列表
-  const handleSaveAndFetchReleases = async () => {
-    const slug = repoSlug.trim();
-    if (!slug) {
-      Alert.alert('请填写 GitHub 仓库', '例如：chooleys/nbt-carlink（私有仓库请同时填写只读访问令牌）');
-      return;
-    }
+  // 刷新在线车机包版本列表（直连 chooleys/nbt-car）
+  const handleFetchReleases = async () => {
     setFetchingReleases(true);
     try {
-      const saved = await saveGitHubRepoSettings(slug, repoToken.trim());
-      setRepoSlug(saved.repoSlug);
-      appendLog(
-        `已保存仓库配置：${saved.repoSlug}（${saved.hasToken ? '私有令牌认证' : '匿名公开访问'}），正在拉取在线 Releases...`
-      );
-      const list = await fetchGitHubReleases(saved.repoSlug, repoToken.trim());
+      appendLog('正在从在线仓库（chooleys/nbt-car）获取最新车机包版本列表...');
+      const list = await fetchGitHubReleases();
       setReleases(list);
       const cached = await listLocalPackages();
       setLocalPackages(cached);
@@ -301,13 +290,10 @@ function InstallerScreen() {
         `正在下载 ${rel.tagName} / ${asset.name}（${(asset.size / 1024).toFixed(1)} KB）到手机本地离线仓库...`
       );
       const res = await downloadGitHubReleaseAsset(
-        repoSlug.trim(),
         rel.tagName,
         rel.name,
         asset.name,
-        asset.apiUrl,
-        asset.browserDownloadUrl,
-        repoToken.trim()
+        asset.browserDownloadUrl
       );
       const cached = await listLocalPackages();
       setLocalPackages(cached);
@@ -715,7 +701,7 @@ function InstallerScreen() {
       '选择要刷入车机的安装包',
       selectedCached
         ? `当前已选定提前下载的版本：${selectedCached.tagName}（${selectedCached.assetName}），也可使用 APK 内置包或手动选文件：`
-        : '可在下方「私有 GitHub 车机包仓库」提前下载任意版本到本地，或直接使用 APK 内置离线包：',
+        : '可在下方「在线车机包版本与离线缓存」提前下载任意版本到本地，或直接使用 APK 内置离线包：',
       buttons
     );
   };
@@ -1200,44 +1186,18 @@ function InstallerScreen() {
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>私有 GitHub 车机包仓库（在线选包 / 提前下载）</Text>
-          <Text style={styles.label}>GitHub 仓库（格式：用户名/仓库名）</Text>
-          <TextInput
-            style={styles.input}
-            value={repoSlug}
-            onChangeText={setRepoSlug}
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder="例如：chooleys/nbt-car"
-            placeholderTextColor="#64748b"
-          />
-
-          <View style={styles.pwdHeader}>
-            <Text style={styles.label}>私有仓库只读令牌（Fine-grained PAT，仅保存在本机）</Text>
-            <TouchableOpacity onPress={() => setShowRepoToken((v) => !v)}>
-              <Text style={styles.toggleText}>{showRepoToken ? '隐藏' : '显示'}</Text>
-            </TouchableOpacity>
-          </View>
-          <TextInput
-            style={styles.input}
-            value={repoToken}
-            onChangeText={setRepoToken}
-            autoCapitalize="none"
-            autoCorrect={false}
-            secureTextEntry={!showRepoToken}
-            placeholder="github_pat_...（仅需 Contents 只读权限，公开仓库可留空）"
-            placeholderTextColor="#64748b"
-          />
+          <Text style={styles.cardTitle}>在线车机包版本与离线缓存</Text>
+          <Text style={styles.meta}>云端源：github.com/chooleys/nbt-car（免配置直连）</Text>
 
           <TouchableOpacity
             style={[styles.repoFetchBtn, fetchingReleases && styles.btnDisabled]}
-            onPress={handleSaveAndFetchReleases}
+            onPress={handleFetchReleases}
             disabled={fetchingReleases}
           >
             {fetchingReleases ? (
               <ActivityIndicator color="#fff" />
             ) : (
-              <Text style={styles.connectBtnText}>保存配置并刷新在线车机包列表</Text>
+              <Text style={styles.connectBtnText}>刷新在线车机包列表</Text>
             )}
           </TouchableOpacity>
 
