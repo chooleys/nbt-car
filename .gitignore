@@ -1,0 +1,34 @@
+# Third-party binaries & local APKs (never push to git)
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*_id_ecdsa*
+*_id_ed25519*
+github_token.txt
+
+# Node / Expo / React Native
+node_modules/
+mobile-installer/.expo/
+mobile-installer/dist/
+mobile-installer/web-build/
+mobile-installer/android/
+mobile-installer/ios/
+*.log
+npm-debug.log*
+
+# Headunit QNX build intermediates (upload .tar.gz via GitHub Releases instead)
+headunit/build*/
+headunit/dist*/
+headunit/nbt-carlink-qnx-armv7.tar.gz
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

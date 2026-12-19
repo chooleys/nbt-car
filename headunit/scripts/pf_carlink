@@ -1,0 +1,96 @@
+#!/bin/sh
+# Universal BMW / MINI / Supra NBT EVO (ID5/ID6) Packet Filter helper for NBT-CarLink.
+# Uses exact QNX stock paths (/fs/sda0/etc/pf.conf, /bin/pfctl) and real NBT EVO wireless
+# interfaces discovered from NBT-AAD:
+#   - uap0: CarPlay SoftAP (172.16.224.1 / 172.16.224.0/24)
+#   - wfd0: Wi-Fi Direct P2P (172.16.222.1 / 172.16.222.0/24)
+# Uses only stock QNX commands (sed, diff, cp, cat, /bin/pfctl; avoids awk/printf).
+set -eu
+LC_ALL=C
+export LC_ALL
+
+ACTION="${1:---check}"
+FS_ROOT=/fs/sda0
+PF_PATH="$FS_ROOT/etc/pf.conf"
+if [ ! -f "$PF_PATH" ]; then PF_PATH=/etc/pf.conf; fi
+PFCTL=/bin/pfctl
+if [ ! -x "$PFCTL" ]; then PFCTL=$(command -v pfctl 2>/dev/null || echo /bin/pfctl); fi
+
+HDR_LINE="# ICCOA CarLink + CarLife+ 7Ch wireless (NBT-CarLink v0.8): uap0 and wfd0"
+R1="pass quick on uap0 proto tcp from 172.16.224/24 to 172.16.224.1 port { 57209, 57219, 7236, 15550, 15551, 19000, 17240, 18240, 19240, 19241, 19242, 19340, 19440 } keep state"
+R2="pass quick on uap0 proto tcp from 172.16.224.1 to 172.16.224/24 port { 57209, 57219, 7236, 15550, 15551, 19000, 7240, 8240, 9240, 9241, 9242, 9340, 9440 } keep state"
+R3="pass quick on uap0 proto udp from 172.16.224/24 to 172.16.224.1 port 15550 keep state"
+R4="pass quick on wfd0 proto tcp from 172.16.222/24 to 172.16.222.1 port { 57209, 57219, 7236, 15550, 15551, 19000, 17240, 18240, 19240, 19241, 19242, 19340, 19440 } keep state"
+R5="pass quick on wfd0 proto tcp from 172.16.222.1 to 172.16.222/24 port { 57209, 57219, 7236, 15550, 15551, 19000, 7240, 8240, 9240, 9241, 9242, 9340, 9440 } keep state"
+R6="pass quick on wfd0 proto udp from 172.16.222/24 to 172.16.222.1 port 15550 keep state"
+
+strip_carlink_rules() {
+    sed \
+        -e '/NBT-CarLink/d' \
+        -e '/57219/d' \
+        -e '/57209/d' \
+        -e '/17240/d' \
+        -e '/port 15550 keep state/d' \
+        "$1"
+}
+
+[ -f "$PF_PATH" ] && [ -r "$PF_PATH" ] && [ ! -L "$PF_PATH" ] || {
+    echo "ERROR: Cannot read PF config at $PF_PATH" >&2
+    exit 1
+}
+
+TMP_CHECK="/dev/shmem/pf_carlink-check.conf"
+trap 'rm -f "$TMP_CHECK"' 0
+
+case "$ACTION" in
+  --check)
+    if grep -q "NBT-CarLink v0.8" "$PF_PATH" 2>/dev/null && grep -q "17240" "$PF_PATH" 2>/dev/null; then
+        "$PFCTL" -n -f "$PF_PATH" >/dev/null 2>&1 || { echo "PF_CARLINK=syntax_error"; exit 2; }
+        echo "PF_CARLINK=installed_v0.8 ($PF_PATH)"
+        exit 0
+    fi
+    echo "PF_CARLINK=missing_or_outdated ($PF_PATH)"
+    exit 1
+    ;;
+
+  --install)
+    if grep -q "NBT-CarLink v0.8" "$PF_PATH" 2>/dev/null && grep -q "17240" "$PF_PATH" 2>/dev/null; then
+        "$PFCTL" -n -f "$PF_PATH" >/dev/null 2>&1
+        echo "PF_CARLINK_ALREADY_INSTALLED"
+        exit 0
+    fi
+    strip_carlink_rules "$PF_PATH" > "$TMP_CHECK"
+    {
+        echo ""
+        echo "$HDR_LINE"
+        echo "$R1"
+        echo "$R2"
+        echo "$R3"
+        echo "$R4"
+        echo "$R5"
+        echo "$R6"
+    } >> "$TMP_CHECK"
+    # Strictly validate syntax BEFORE writing to persistent pf.conf
+    "$PFCTL" -n -f "$TMP_CHECK" || { echo "ERROR: pfctl rejected CarLink rules" >&2; exit 1; }
+    mkdir -p /opt/carlink
+    [ -f /opt/carlink/pf.bak ] || cp -p "$PF_PATH" /opt/carlink/pf.bak
+    cat "$TMP_CHECK" > "$PF_PATH"
+    "$PFCTL" -n -f "$PF_PATH" || { echo "ERROR: post-write pfctl verify failed" >&2; exit 1; }
+    "$PFCTL" -f "$PF_PATH" 2>/dev/null || true
+    echo "PF_CARLINK_INSTALL_OK"
+    ;;
+
+  --uninstall)
+    strip_carlink_rules "$PF_PATH" > "$TMP_CHECK"
+    [ -s "$TMP_CHECK" ] || { echo "ERROR: Cleaned pf.conf is empty" >&2; exit 1; }
+    "$PFCTL" -n -f "$TMP_CHECK" || { echo "ERROR: pfctl rejected cleaned pf.conf" >&2; exit 1; }
+    cat "$TMP_CHECK" > "$PF_PATH"
+    "$PFCTL" -f "$PF_PATH" 2>/dev/null || true
+    echo "PF_CARLINK_UNINSTALL_OK"
+    ;;
+
+  *)
+    echo "Usage: $0 {--check|--install|--uninstall}"
+    exit 1
+    ;;
+esac

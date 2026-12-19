@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+
+  <queries>
+    <package android:name="com.oplus.ocar" />
+    <package android:name="com.baidu.carlife.oppo" />
+    <package android:name="com.miui.carlink" />
+    <package android:name="com.carwith.launcher" />
+    <package android:name="com.vivo.carlauncher" />
+    <package android:name="com.vivo.car.networking" />
+    <package android:name="com.hihonor.auto" />
+    <package android:name="com.baidu.carlife.honor" />
+  </queries>
+</manifest>

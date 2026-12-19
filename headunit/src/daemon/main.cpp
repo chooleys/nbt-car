@@ -1,0 +1,593 @@
+#include "ble_advertiser.hpp"
+#include "carlife_hu.hpp"
+#include "carlink_ipc.hpp"
+#include "iccoa_ucar_v2.hpp"
+#include "id6_env.hpp"
+#include "mmr_video_sink.hpp"
+#include "rtp_ts_demuxer.hpp"
+#include "ucar_protocol.hpp"
+#include "usb_carlink.hpp"
+#include "video_renderer.hpp"
+#include "wfd_rtsp.hpp"
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <errno.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace carlink {
+int create_ipc_listen_fd(const char* sock_path);
+}
+
+namespace {
+
+volatile sig_atomic_t g_running = 1;
+
+void on_signal(int signo) {
+    (void)signo;
+    g_running = 0;
+}
+
+void write_pid_file(const char* path) {
+    FILE* fp = std::fopen(path, "w");
+    if (fp) {
+        std::fprintf(fp, "%d\n", static_cast<int>(::getpid()));
+        std::fclose(fp);
+    }
+}
+
+bool send_all(int fd, const uint8_t* data, size_t len) {
+    if (fd < 0) return false;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, data + sent, len - sent, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int create_tcp_listen_fd(uint16_t port) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port);
+
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    if (::listen(fd, 4) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int create_udp_listen_fd(uint16_t port) {
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    // Enlarge UDP receive buffer to prevent MPEG-TS drops during 1080p/widescreen IDR bursts
+    int rcvbuf = 512 * 1024;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port);
+
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void push_hmi_status(int hmi_fd, carlink::SessionState st, const std::string& info) {
+    if (hmi_fd < 0) return;
+    carlink::IpcMessage msg;
+    std::memset(&msg, 0, sizeof(msg));
+    msg.magic  = carlink::kIpcMagic;
+    msg.opcode = carlink::IPC_STATUS_UPDATE;
+    msg.arg0   = static_cast<int32_t>(st);
+    size_t copy_len = info.size() < sizeof(msg.payload) - 1 ? info.size() : sizeof(msg.payload) - 1;
+    if (copy_len > 0) {
+        std::memcpy(msg.payload, info.data(), copy_len);
+        msg.payload_len = static_cast<uint16_t>(copy_len);
+    }
+    send_all(hmi_fd, reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+}
+
+void print_ble_preview(const carlink::DaemonConfig& cfg) {
+    carlink::protocol::BleAdvConfig bcfg;
+    bcfg.device_name = cfg.device_name;
+    std::memset(bcfg.bt_mac, 0, sizeof(bcfg.bt_mac));
+    bcfg.capabilities = carlink::protocol::BLE_CAP_WIFI_5G_AP |
+                        carlink::protocol::BLE_CAP_ROTARY_KNOB |
+                        carlink::protocol::BLE_CAP_BT_A2DP_SINK;
+    bcfg.pairing_state   = 1;
+    bcfg.adv_interval_ms = 100;
+
+    std::vector<uint8_t> adv = carlink::protocol::BleAdvertiser::build_adv_data(bcfg);
+    std::vector<uint8_t> sr  = carlink::protocol::BleAdvertiser::build_scan_rsp_data(bcfg);
+    std::printf("[BLE] Built universal ICCOA CarLink ADV (%u bytes) & ScanRsp (%u bytes) for '%s'\n",
+                static_cast<unsigned>(adv.size()),
+                static_cast<unsigned>(sr.size()),
+                cfg.device_name);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // Line-buffer stdout & unbuffer stderr so logs flush live to /var/opt/carlink/carlink.log
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+
+    const char* cfg_path  = carlink::kDefaultConfig;
+    const char* sock_path = carlink::kIpcSocketPath;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            cfg_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
+            sock_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--version") == 0) {
+            std::printf("nbt-carlinkd 0.8.0-id6-universal (QNX 6.5.0 armv7 | CarLife+7Ch+ICCOA-v2+USB-BLE+MMR1283+PluginApp)\n");
+            return 0;
+        } else if (std::strcmp(argv[i], "--probe-mmr") == 0) {
+            std::string report;
+            bool ok = carlink::media::MmrVideoSink::probe_mmr(&report);
+            std::printf("MMR_PROBE=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
+            return ok ? 0 : 1;
+        } else if (std::strcmp(argv[i], "--probe-usb") == 0) {
+            std::string report;
+            bool ok = carlink::protocol::UsbCarlinkManager::probe_usb(&report);
+            std::printf("USB_PROBE=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
+            return ok ? 0 : 1;
+        } else if (std::strcmp(argv[i], "--test-carlife") == 0) {
+            std::string report;
+            bool ok = carlink::protocol::CarlifeHuServer::self_test_crypto(&report);
+            std::printf("CARLIFE_CRYPTO=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
+            return ok ? 0 : 1;
+        }
+    }
+
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    ::mkdir(carlink::kRuntimeDir, 0755);
+    write_pid_file(carlink::kPidFilePath);
+
+    carlink::DaemonConfig cfg;
+    bool loaded = carlink::load_config(cfg_path, &cfg);
+
+    // Universal BMW / MINI / Supra ID5/ID6 auto-detection (NBT-AAD method: carplay.ini -> QNX Screen -> NBT_SCREEN)
+    carlink::Id6HeadUnitProfile hu_prof = carlink::detect_id6_headunit_profile();
+    if (cfg.width == 0 || cfg.height == 0) {
+        cfg.width  = hu_prof.width;
+        cfg.height = hu_prof.height;
+    }
+    if (cfg.dpi == 0) {
+        cfg.dpi = hu_prof.dpi;
+    }
+
+    std::printf("[DAEMON] Starting nbt-carlinkd v0.8.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+                cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
+    print_ble_preview(cfg);
+
+    int ipc_listen_fd   = carlink::create_ipc_listen_fd(sock_path);
+    int iccoa_listen_fd = create_tcp_listen_fd(carlink::protocol::kIccoaAuthPort); // Real OPPO Car+ TCP :57209
+    int ctrl_listen_fd  = create_tcp_listen_fd(cfg.control_port);
+    int rtsp_listen_fd  = create_tcp_listen_fd(cfg.rtsp_port);
+    int uibc_listen_fd  = create_tcp_listen_fd(15551);
+    int rtp_tcp_listen  = create_tcp_listen_fd(15550);
+    int rtp_udp_fd      = create_udp_listen_fd(15550);
+
+    if (ipc_listen_fd < 0 || iccoa_listen_fd < 0 || ctrl_listen_fd < 0 || rtsp_listen_fd < 0 ||
+        uibc_listen_fd < 0 || rtp_tcp_listen < 0 || rtp_udp_fd < 0) {
+        std::fprintf(stderr, "[DAEMON] Failed to bind one or more sockets: %s\n", std::strerror(errno));
+        return 1;
+    }
+
+    int hmi_fd     = -1;
+    int iccoa_fd   = -1;
+    int ctrl_fd    = -1;
+    int rtsp_fd    = -1;
+    int uibc_fd    = -1;
+    int rtp_tcp_fd = -1;
+    bool rvc_preempted = false;
+    bool hmi_foreground = false;
+    carlink::SessionState session_state = carlink::STATE_IDLE;
+
+    // Primary universal ID6 hardware H.264 decoder via QNX mm-renderer + /var/opt/carlink/annexb.fifo
+    carlink::media::MmrVideoSink video_renderer;
+    video_renderer.init(cfg.width, cfg.height, carlink::media::kDefaultAnnexbFifo);
+
+    carlink::media::DemuxCallbacks demux_cbs;
+    demux_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
+        video_renderer.submit_h264_frame(au);
+    };
+    demux_cbs.on_audio_frame = [&cfg](const carlink::media::AccessUnit& au, uint8_t stream_type) {
+        (void)au;
+        (void)stream_type;
+        // Phase 1 default (audio_backend == 0): media audio runs natively over BMW BT A2DP
+        // for zero conflict with HFP calls & PDC radar tones.
+        if (cfg.audio_backend == 1) {
+            // TODO(Audio PCM Backend): Feed AAC-decoded / LPCM samples to QNX libasound
+        }
+    };
+    carlink::media::RtpTsDemuxer demuxer(demux_cbs);
+
+    // Wire UCar Auth & Control State Machine
+    carlink::protocol::UCarCallbacks ucar_cbs;
+    ucar_cbs.send_raw = [&ctrl_fd](const uint8_t* data, size_t len) -> bool {
+        return send_all(ctrl_fd, data, len);
+    };
+    ucar_cbs.on_state_changed = [&hmi_fd, &session_state](carlink::SessionState st, const std::string& info) {
+        session_state = st;
+        push_hmi_status(hmi_fd, st, info);
+    };
+    ucar_cbs.on_pairing_pin = [](const std::string& pin) {
+        std::printf("[DAEMON] >>> SHOW 6-DIGIT PIN ON ID6 SCREEN: %s <<<\n", pin.c_str());
+    };
+    ucar_cbs.on_wfd_should_start = [&cfg]() {
+        std::printf("[DAEMON] Control authenticated; awaiting WFD RTSP on :%u\n", cfg.rtsp_port);
+    };
+    carlink::protocol::UCarSession ucar_session(cfg, ucar_cbs);
+
+    // Wire Real OPPO ColorOS ICCOA v2 PB3 AUTH/CONTROL Session (TCP :57209)
+    carlink::protocol::IccoaV2Callbacks iccoa_cbs;
+    iccoa_cbs.send_raw = [&iccoa_fd](const uint8_t* data, size_t len) -> bool {
+        return send_all(iccoa_fd, data, len);
+    };
+    iccoa_cbs.on_authenticated = [&hmi_fd, &session_state, &cfg](const std::string& conn_info) {
+        session_state = carlink::STATE_WIFI_HANDOVER;
+        push_hmi_status(hmi_fd, session_state, "OPPO_AUTH_OK");
+        std::printf("[DAEMON] Real OPPO Car+ authenticated (%s); RTSP ready on :%u\n",
+                    conn_info.c_str(), cfg.rtsp_port);
+    };
+    iccoa_cbs.on_disconnected = [&hmi_fd, &session_state]() {
+        session_state = carlink::STATE_IDLE;
+        push_hmi_status(hmi_fd, session_state, "DISCONNECTED");
+    };
+    carlink::protocol::IccoaUCarV2Session iccoa_session(cfg, iccoa_cbs);
+
+    // Start dual-mode QNX libusbdi manager (USB BLE 5.0 ICCOA 0xFCFB advertiser + OPPO USB AOA)
+    carlink::protocol::UsbCarlinkCallbacks usb_cbs;
+    carlink::protocol::UsbCarlinkManager usb_mgr(cfg, usb_cbs);
+    usb_mgr.start();
+
+    // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (OPPO Car+ com.oplus.ocar)
+    carlink::protocol::CarlifeHuCallbacks carlife_cbs;
+    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &rvc_preempted, &hmi_foreground](
+                                       carlink::SessionState st, const std::string& info) {
+        session_state = st;
+        push_hmi_status(hmi_fd, st, info);
+        if (st == carlink::STATE_STREAMING) {
+            if (!rvc_preempted && (hmi_foreground || hmi_fd < 0)) {
+                video_renderer.set_visible(true);
+            }
+        } else if (st == carlink::STATE_IDLE) {
+            video_renderer.set_visible(false);
+        }
+    };
+    carlife_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
+        video_renderer.submit_h264_frame(au);
+    };
+    carlink::protocol::CarlifeHuServer carlife_hu(cfg, carlife_cbs);
+    carlife_hu.start();
+
+    // Wire WFD RTSP M1-M7 Sink Engine
+    carlink::protocol::WfdCallbacks wfd_cbs;
+    wfd_cbs.send_rtsp = [&rtsp_fd](const std::string& msg) -> bool {
+        return send_all(rtsp_fd, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    };
+    wfd_cbs.on_stream_play = [&hmi_fd, &session_state, &demuxer, &video_renderer, &rvc_preempted, &hmi_foreground](
+                                 const carlink::protocol::WfdMediaParams& p) {
+        demuxer.reset();
+        session_state = carlink::STATE_STREAMING;
+        push_hmi_status(hmi_fd, session_state, "STREAMING");
+        if (!rvc_preempted && hmi_foreground) {
+            video_renderer.set_visible(true);
+        }
+        std::printf("[DAEMON] WFD PLAY active -> RTP UDP :%u (%ux%u@%ufps, UIBC=%s)\n",
+                    p.rtp_udp_port, p.width, p.height, p.fps, p.uibc_enabled ? "ON" : "OFF");
+    };
+    wfd_cbs.on_stream_pause = [&video_renderer]() {
+        video_renderer.set_visible(false);
+        std::printf("[DAEMON] WFD stream paused\n");
+    };
+    wfd_cbs.on_stream_teardown = [&hmi_fd, &session_state, &video_renderer, &demuxer]() {
+        video_renderer.set_visible(false);
+        demuxer.reset();
+        session_state = carlink::STATE_IDLE;
+        push_hmi_status(hmi_fd, session_state, "TEARDOWN");
+    };
+    wfd_cbs.on_interleaved_rtp = [&demuxer](uint8_t ch, const uint8_t* rtp, size_t len) {
+        if (ch == 0) {
+            demuxer.feed_rtp_packet(rtp, len);
+        }
+    };
+    carlink::protocol::WfdRtspSession wfd_session(cfg, wfd_cbs);
+
+    std::printf("[DAEMON] Ready. IPC=%s | CarLife+7Ch=:17240..19440 | ICCOA-v2=:%u | UCar=:%u | RTSP=:%u | RTP=:15550 | UIBC=:15551\n",
+                sock_path, static_cast<unsigned>(carlink::protocol::kIccoaAuthPort), cfg.control_port, cfg.rtsp_port);
+
+    uint8_t rx_buf[8192];
+
+    while (g_running) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+
+        int max_fd = -1;
+        auto add_fd = [&rfds, &max_fd](int fd) {
+            if (fd >= 0) {
+                FD_SET(fd, &rfds);
+                if (fd > max_fd) max_fd = fd;
+            }
+        };
+
+        add_fd(ipc_listen_fd);
+        add_fd(iccoa_listen_fd);
+        add_fd(ctrl_listen_fd);
+        add_fd(rtsp_listen_fd);
+        add_fd(uibc_listen_fd);
+        add_fd(rtp_tcp_listen);
+        add_fd(rtp_udp_fd);
+        add_fd(hmi_fd);
+        add_fd(iccoa_fd);
+        add_fd(ctrl_fd);
+        add_fd(rtsp_fd);
+        add_fd(uibc_fd);
+        add_fd(rtp_tcp_fd);
+
+        struct timeval tv;
+        tv.tv_sec  = 1;
+        tv.tv_usec = 0;
+
+        int ret = ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        uint64_t now_s = static_cast<uint64_t>(std::time(nullptr));
+        ucar_session.on_timer_tick(now_s);
+        usb_mgr.on_timer_tick(now_s);
+        // Retry connecting to QNX mm-renderer gracefully if it was still booting after appreset
+        if (!video_renderer.is_mmr_ready()) {
+            video_renderer.ensure_mmr_connected();
+        }
+        if (ret == 0) continue;
+
+        // High-priority media path: drain UDP RTP/MPEG-TS packet
+        if (FD_ISSET(rtp_udp_fd, &rfds)) {
+            ssize_t n = ::recvfrom(rtp_udp_fd, rx_buf, sizeof(rx_buf), 0, nullptr, nullptr);
+            if (n > 0) {
+                demuxer.feed_rtp_packet(rx_buf, static_cast<size_t>(n));
+            }
+        }
+
+        // Accept TCP / IPC connections
+        if (FD_ISSET(ipc_listen_fd, &rfds)) {
+            int cfd = ::accept(ipc_listen_fd, nullptr, nullptr);
+            if (cfd >= 0) {
+                if (hmi_fd >= 0) ::close(hmi_fd);
+                hmi_fd = cfd;
+                std::printf("[DAEMON] HMI plugin connected\n");
+            }
+        }
+        if (FD_ISSET(iccoa_listen_fd, &rfds)) {
+            int pfd = ::accept(iccoa_listen_fd, nullptr, nullptr);
+            if (pfd >= 0) {
+                if (iccoa_fd >= 0) ::close(iccoa_fd);
+                iccoa_fd = pfd;
+                iccoa_session.on_connected();
+            }
+        }
+        if (FD_ISSET(rtp_tcp_listen, &rfds)) {
+            int tfd = ::accept(rtp_tcp_listen, nullptr, nullptr);
+            if (tfd >= 0) {
+                if (rtp_tcp_fd >= 0) ::close(rtp_tcp_fd);
+                rtp_tcp_fd = tfd;
+                std::printf("[DAEMON] RTP/AVP/TCP media peer connected on :15550\n");
+            }
+        }
+        if (FD_ISSET(ctrl_listen_fd, &rfds)) {
+            int pfd = ::accept(ctrl_listen_fd, nullptr, nullptr);
+            if (pfd >= 0) {
+                if (ctrl_fd >= 0) ::close(ctrl_fd);
+                ctrl_fd = pfd;
+                ucar_session.on_connected();
+            }
+        }
+        if (FD_ISSET(rtsp_listen_fd, &rfds)) {
+            int rfd = ::accept(rtsp_listen_fd, nullptr, nullptr);
+            if (rfd >= 0) {
+                if (rtsp_fd >= 0) ::close(rtsp_fd);
+                rtsp_fd = rfd;
+                wfd_session.on_connected();
+            }
+        }
+        if (FD_ISSET(uibc_listen_fd, &rfds)) {
+            int ufd = ::accept(uibc_listen_fd, nullptr, nullptr);
+            if (ufd >= 0) {
+                if (uibc_fd >= 0) ::close(uibc_fd);
+                uibc_fd = ufd;
+                std::printf("[DAEMON] UIBC input TCP channel connected\n");
+            }
+        }
+
+        // Read Real OPPO Car+ ICCOA v2 PB3 TCP (:57209)
+        if (iccoa_fd >= 0 && FD_ISSET(iccoa_fd, &rfds)) {
+            ssize_t n = ::recv(iccoa_fd, rx_buf, sizeof(rx_buf), 0);
+            if (n > 0) {
+                iccoa_session.on_bytes_received(rx_buf, static_cast<size_t>(n));
+            } else {
+                ::close(iccoa_fd);
+                iccoa_fd = -1;
+                iccoa_session.on_disconnected();
+            }
+        }
+
+        // Read RTP-over-TCP media stream (:15550)
+        if (rtp_tcp_fd >= 0 && FD_ISSET(rtp_tcp_fd, &rfds)) {
+            ssize_t n = ::recv(rtp_tcp_fd, rx_buf, sizeof(rx_buf), 0);
+            if (n > 0) {
+                demuxer.feed_rtp_packet(rx_buf, static_cast<size_t>(n));
+            } else {
+                ::close(rtp_tcp_fd);
+                rtp_tcp_fd = -1;
+            }
+        }
+
+        // Read UCar Control TCP
+        if (ctrl_fd >= 0 && FD_ISSET(ctrl_fd, &rfds)) {
+            ssize_t n = ::recv(ctrl_fd, rx_buf, sizeof(rx_buf), 0);
+            if (n > 0) {
+                ucar_session.on_bytes_received(rx_buf, static_cast<size_t>(n));
+            } else {
+                ::close(ctrl_fd);
+                ctrl_fd = -1;
+                ucar_session.on_disconnected();
+            }
+        }
+
+        // Read WFD RTSP TCP (including optional TCP interleaved RTP)
+        if (rtsp_fd >= 0 && FD_ISSET(rtsp_fd, &rfds)) {
+            ssize_t n = ::recv(rtsp_fd, rx_buf, sizeof(rx_buf), 0);
+            if (n > 0) {
+                wfd_session.on_bytes_received(rx_buf, static_cast<size_t>(n));
+            } else {
+                ::close(rtsp_fd);
+                rtsp_fd = -1;
+                wfd_session.on_disconnected();
+            }
+        }
+
+        // Monitor UIBC disconnect
+        if (uibc_fd >= 0 && FD_ISSET(uibc_fd, &rfds)) {
+            ssize_t n = ::recv(uibc_fd, rx_buf, sizeof(rx_buf), 0);
+            if (n <= 0) {
+                ::close(uibc_fd);
+                uibc_fd = -1;
+            }
+        }
+
+        // Read ID6 HMI IPC (foreground/background, RVC/PDC preempt, iDrive knob & MFL buttons)
+        if (hmi_fd >= 0 && FD_ISSET(hmi_fd, &rfds)) {
+            carlink::IpcMessage msg;
+            ssize_t n = ::recv(hmi_fd, &msg, sizeof(msg), 0);
+            if (n == static_cast<ssize_t>(sizeof(msg)) && msg.magic == carlink::kIpcMagic) {
+                switch (msg.opcode) {
+                    case carlink::IPC_PING:
+                        push_hmi_status(hmi_fd, session_state, "PONG");
+                        break;
+                    case carlink::IPC_HMI_SHOW:
+                        hmi_foreground = true;
+                        if (!rvc_preempted && session_state == carlink::STATE_STREAMING) {
+                            video_renderer.set_visible(true);
+                        }
+                        break;
+                    case carlink::IPC_HMI_HIDE:
+                        hmi_foreground = false;
+                        video_renderer.set_visible(false);
+                        break;
+                    case carlink::IPC_HMI_RVC_PREEMPT:
+                        rvc_preempted = true;
+                        video_renderer.set_visible(false); // Immediate safety yield!
+                        ucar_session.send_video_focus(false);
+                        wfd_session.request_pause();
+                        break;
+                    case carlink::IPC_HMI_RVC_RELEASE:
+                        rvc_preempted = false;
+                        ucar_session.send_video_focus(true);
+                        wfd_session.request_resume();
+                        if (hmi_foreground && session_state == carlink::STATE_STREAMING) {
+                            video_renderer.set_visible(true);
+                        }
+                        break;
+                    case carlink::IPC_INPUT_ROTATE: {
+                        uint16_t key = (msg.arg0 >= 0) ? 0x0009 : 0x0015;
+                        if (uibc_fd >= 0) {
+                            auto down = carlink::protocol::UibcEncoder::encode_generic_key(key, true);
+                            auto up   = carlink::protocol::UibcEncoder::encode_generic_key(key, false);
+                            send_all(uibc_fd, down.data(), down.size());
+                            send_all(uibc_fd, up.data(), up.size());
+                        }
+                        carlife_hu.send_hard_key(msg.arg0 >= 0 ? 22 : 21); // DPAD_RIGHT / DPAD_LEFT
+                        ucar_session.send_idrive_input(0x1000, msg.arg0);
+                        break;
+                    }
+                    case carlink::IPC_INPUT_TILT: {
+                        int kc = (msg.arg0 == 1) ? 19 : (msg.arg0 == 2) ? 20 : (msg.arg0 == 3) ? 21 : 22;
+                        carlife_hu.send_hard_key(kc);
+                        break;
+                    }
+                    case carlink::IPC_INPUT_PRESS: {
+                        uint16_t uibc_key = carlink::protocol::UibcEncoder::map_bmw_key_to_uibc(msg.arg0);
+                        if (uibc_fd >= 0 && uibc_key != 0) {
+                            auto pkt = carlink::protocol::UibcEncoder::encode_generic_key(uibc_key, msg.arg1 != 0);
+                            send_all(uibc_fd, pkt.data(), pkt.size());
+                        }
+                        if (msg.arg1 != 0) {
+                            int cl_key = -1;
+                            if (msg.arg0 == carlink::KEY_IDRIVE_PUSH) cl_key = 23; // DPAD_CENTER
+                            else if (msg.arg0 == carlink::KEY_IDRIVE_BACK) cl_key = 4; // BACK
+                            else if (msg.arg0 == carlink::KEY_IDRIVE_MENU) cl_key = 3; // HOME
+                            else if (msg.arg0 == carlink::KEY_MFL_NEXT) cl_key = 87; // MEDIA_NEXT
+                            else if (msg.arg0 == carlink::KEY_MFL_PREV) cl_key = 88; // MEDIA_PREVIOUS
+                            if (cl_key > 0) carlife_hu.send_hard_key(cl_key);
+                        }
+                        ucar_session.send_idrive_input(msg.arg0, msg.arg1);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            } else {
+                ::close(hmi_fd);
+                hmi_fd = -1;
+            }
+        }
+    }
+
+    carlife_hu.stop();
+    usb_mgr.stop();
+    video_renderer.shutdown();
+    if (hmi_fd >= 0) ::close(hmi_fd);
+    if (ctrl_fd >= 0) ::close(ctrl_fd);
+    if (rtsp_fd >= 0) ::close(rtsp_fd);
+    if (uibc_fd >= 0) ::close(uibc_fd);
+    ::close(rtp_udp_fd);
+    ::close(uibc_listen_fd);
+    ::close(rtsp_listen_fd);
+    ::close(ctrl_listen_fd);
+    ::close(ipc_listen_fd);
+    ::unlink(sock_path);
+    ::unlink(carlink::kPidFilePath);
+    return 0;
+}
