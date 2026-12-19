@@ -1,0 +1,39 @@
+name: Publish Head-Unit Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare QNX head-unit bundle asset
+        run: |
+          SRC="mobile-installer/modules/enet-ssh/android/src/main/assets/nbt-carlink-qnx-armv7.tgz"
+          if [ ! -f "$SRC" ]; then
+            echo "Compiled QNX bundle not found at $SRC"
+            exit 1
+          fi
+          cp "$SRC" nbt-carlink-qnx-armv7.tar.gz
+          ls -lh nbt-carlink-qnx-armv7.tar.gz
+
+      - name: Create or update GitHub Release with QNX bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" nbt-carlink-qnx-armv7.tar.gz --clobber
+          else
+            gh release create "$TAG" nbt-carlink-qnx-armv7.tar.gz \
+              --title "NBT-CarLink ${TAG}" \
+              --generate-notes
+          fi
