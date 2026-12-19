@@ -183,42 +183,67 @@ object CarLifeBridge {
     )
   }
 
-  private fun findWifiNetworkAndTarget(ctx: Context, userHuIp: String): Triple<Network?, String, String> {
+  private fun findBestNetworkAndTarget(ctx: Context, userHuIp: String): Triple<Network?, String, String> {
     val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val manual = userHuIp.trim()
+
     var wifiNet: Network? = null
-    var localIp = ""
-    var guessedGateway = ""
+    var wifiIp = ""
+    var wifiGw = ""
+
+    var ethNet: Network? = null
+    var ethIp = ""
 
     for (net in cm.allNetworks) {
       val caps = cm.getNetworkCapabilities(net) ?: continue
-      if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
       val lp = cm.getLinkProperties(net) ?: continue
-      val v4 = lp.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }
-      if (v4 != null) {
+      val v4 = lp.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>()
+        .firstOrNull { !it.isLoopbackAddress } ?: continue
+      val ipStr = v4.hostAddress ?: ""
+
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && wifiNet == null) {
         wifiNet = net
-        localIp = v4.hostAddress ?: ""
-        // Prefer real gateway from routes if available
+        wifiIp = ipStr
         val gw = lp.routes.mapNotNull { it.gateway as? Inet4Address }
           .firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }
-        guessedGateway = gw?.hostAddress ?: when {
-          localIp.startsWith("172.16.224.") -> "172.16.224.1"
-          localIp.startsWith("172.16.222.") -> "172.16.222.1"
+        wifiGw = gw?.hostAddress ?: when {
+          ipStr.startsWith("172.16.224.") -> "172.16.224.1"
+          ipStr.startsWith("172.16.222.") -> "172.16.222.1"
           else -> {
-            val parts = localIp.split(".")
+            val parts = ipStr.split(".")
             if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}.1" else "172.16.224.1"
           }
         }
-        break
+      } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && ethNet == null) {
+        ethNet = net
+        ethIp = ipStr
       }
     }
 
-    val target = userHuIp.trim().ifEmpty { guessedGateway.ifEmpty { "172.16.224.1" } }
-    return Triple(wifiNet, localIp, target)
+    // If user explicitly supplied a target IP matching eth0 subnet (e.g. 10.96.152.61 or 169.254.x.x), use Ethernet!
+    if (manual.isNotEmpty() && ethNet != null) {
+      val ethPrefix = ethIp.split(".").take(3).joinToString(".")
+      if (manual.startsWith("169.254.") || (ethPrefix.isNotEmpty() && manual.startsWith("$ethPrefix."))) {
+        return Triple(ethNet, "eth0:$ethIp", manual)
+      }
+    }
+
+    // Otherwise prefer Wi-Fi (BMW uap0 172.16.224.1 or wfd0 172.16.222.1)
+    if (wifiNet != null) {
+      val target = manual.ifEmpty { wifiGw.ifEmpty { "172.16.224.1" } }
+      return Triple(wifiNet, wifiIp, target)
+    }
+
+    if (ethNet != null && manual.isNotEmpty()) {
+      return Triple(ethNet, "eth0:$ethIp", manual)
+    }
+
+    return Triple(null, "", manual.ifEmpty { "172.16.224.1" })
   }
 
   fun getStatus(ctx: Context): Map<String, Any?> {
     val found = detectInstalledVendor(ctx)
-    val (_, wifiIp, guessedHu) = findWifiNetworkAndTarget(ctx, resolvedHuIp)
+    val (_, wifiIp, guessedHu) = findBestNetworkAndTarget(ctx, resolvedHuIp)
     val carlifeOppoVer = getPkgVersion(ctx, "com.baidu.carlife.oppo") ?: "无"
     return mapOf(
       "running" to running.get(),
@@ -251,26 +276,31 @@ object CarLifeBridge {
     val appCtx = ctx.applicationContext
     stop()
 
-    val (wifiNet, wifiIp, huIp) = findWifiNetworkAndTarget(appCtx, targetHuIp)
-    wifiLocalIp = wifiIp
+    val (boundNet, localIp, huIp) = findBestNetworkAndTarget(appCtx, targetHuIp)
+    wifiLocalIp = localIp
     resolvedHuIp = huIp
     videoBytes.set(0L)
     totalBytes.set(0L)
     activeChannels.set(0)
 
-    if (wifiNet == null) {
+    if (boundNet == null) {
       stateText = "error"
-      detailText = "手机尚未连接宝马车机 Wi-Fi 热点（未检测到 Wi-Fi 网卡），请先连上车机热点再点一键无线投屏。"
+      detailText = "未检测到可用的 Wi-Fi 或有线网卡，请先将手机 Wi-Fi 连上宝马车机热点（172.16.224.x / 172.16.222.x）。"
       return mapOf("started" to false, "state" to stateText, "detail" to detailText, "huIp" to huIp, "wifiIp" to "")
     }
 
+    val isBmwWifi = localIp.startsWith("172.16.224.") || localIp.startsWith("172.16.222.") || localIp.startsWith("eth0:")
     val launchRes = launchVendorCarApp(appCtx, killFirst)
     running.set(true)
     stateText = "starting"
-    detailText = "已通过 Wi-Fi($wifiIp -> 车机 $huIp) 启动无线桥接，正在等待 OPPO Car+ 监听本地端口..."
+    detailText = if (isBmwWifi) {
+      "已通过通道($localIp -> 车机 $huIp) 启动桥接，正在等待 OPPO Car+ 建立本地 7240 端口..."
+    } else {
+      "提示：当前 Wi-Fi($localIp) 可能不是宝马热点（应为 172.16.224.x 或 172.16.222.x）；仍在尝试连接车机 $huIp..."
+    }
 
     val t = Thread({
-      bridgeSupervisorLoop(wifiNet, huIp)
+      bridgeSupervisorLoop(boundNet, huIp)
     }, "nbt-carlife-bridge")
     t.isDaemon = true
     workerThread = t

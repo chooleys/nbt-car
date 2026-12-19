@@ -154,12 +154,18 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 0.8.0-id6-universal (QNX 6.5.0 armv7 | CarLife+7Ch+ICCOA-v2+USB-BLE+MMR1283+PluginApp)\n");
+            std::printf("nbt-carlinkd 0.9.0-id6-universal (QNX 6.5.0 armv7 | CarLife+7Ch+mdevpush-IVA-HD+Layer1283+PluginApp)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-mmr") == 0) {
             std::string report;
             bool ok = carlink::media::MmrVideoSink::probe_mmr(&report);
             std::printf("MMR_PROBE=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
+            return ok ? 0 : 1;
+        } else if (std::strcmp(argv[i], "--test-mdev") == 0) {
+            carlink::Id6HeadUnitProfile p = carlink::detect_id6_headunit_profile();
+            std::string report;
+            bool ok = carlink::media::MmrVideoSink::probe_mdev(p.width, p.height, 30, &report);
+            std::printf("MDEV_PROBE=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
             return ok ? 0 : 1;
         } else if (std::strcmp(argv[i], "--probe-usb") == 0) {
             std::string report;
@@ -194,7 +200,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v0.8.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v0.9.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_ble_preview(cfg);
 
@@ -222,9 +228,9 @@ int main(int argc, char** argv) {
     bool hmi_foreground = false;
     carlink::SessionState session_state = carlink::STATE_IDLE;
 
-    // Primary universal ID6 hardware H.264 decoder via QNX mm-renderer + /var/opt/carlink/annexb.fifo
+    // Primary universal ID6 hardware H.264 decoder via QNX mm-renderer + mdevpush:/dev/name/local/mdev
     carlink::media::MmrVideoSink video_renderer;
-    video_renderer.init(cfg.width, cfg.height, carlink::media::kDefaultAnnexbFifo);
+    video_renderer.init(cfg.width, cfg.height, cfg.fps);
 
     carlink::media::DemuxCallbacks demux_cbs;
     demux_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
@@ -287,11 +293,12 @@ int main(int argc, char** argv) {
         session_state = st;
         push_hmi_status(hmi_fd, st, info);
         if (st == carlink::STATE_STREAMING) {
+            video_renderer.ensure_mmr_connected();
             if (!rvc_preempted && (hmi_foreground || hmi_fd < 0)) {
                 video_renderer.set_visible(true);
             }
         } else if (st == carlink::STATE_IDLE) {
-            video_renderer.set_visible(false);
+            video_renderer.release_session();
         }
     };
     carlife_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
@@ -377,10 +384,6 @@ int main(int argc, char** argv) {
         uint64_t now_s = static_cast<uint64_t>(std::time(nullptr));
         ucar_session.on_timer_tick(now_s);
         usb_mgr.on_timer_tick(now_s);
-        // Retry connecting to QNX mm-renderer gracefully if it was still booting after appreset
-        if (!video_renderer.is_mmr_ready()) {
-            video_renderer.ensure_mmr_connected();
-        }
         if (ret == 0) continue;
 
         // High-priority media path: drain UDP RTP/MPEG-TS packet
