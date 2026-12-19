@@ -1,0 +1,24 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.nbtcarlink.enetssh'
+version = '0.3.0'
+
+android {
+  namespace "com.nbtcarlink.enetssh"
+  defaultConfig {
+    versionCode 3
+    versionName "0.3.0"
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  androidResources {
+    noCompress += ["tgz", "json"]
+  }
+}
+
+dependencies {
+  implementation 'com.github.mwiede:jsch:0.2.21'
+  implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+}

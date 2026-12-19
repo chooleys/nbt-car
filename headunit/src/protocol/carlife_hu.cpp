@@ -1,0 +1,1262 @@
+#include "carlife_hu.hpp"
+
+#include <arpa/inet.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#ifdef CARLINK_USE_MBEDTLS
+#include <mbedtls/aes.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/rsa.h>
+#endif
+
+namespace carlink {
+namespace protocol {
+
+namespace {
+
+// CarLife+ CMD message IDs (verified against OPPO ColorOS com.oplus.ocar / CarOne)
+static const uint32_t kMsgHello            = 0x18001U;
+static const uint32_t kMsgReceiverInfo     = 0x18003U;
+static const uint32_t kMsgVideoEncoderInit = 0x18007U;
+static const uint32_t kMsgVideoAck         = 0x18009U;
+static const uint32_t kMsgChannelInfo      = 0x18027U;
+static const uint32_t kMsgModuleControl    = 0x18028U;
+static const uint32_t kMsgMdInfoAck        = 0x18048U;
+static const uint32_t kMsgProofResult      = 0x1804aU;
+static const uint32_t kMsgCapability       = 0x18052U;
+static const uint32_t kMsgRsaKey           = 0x1806bU;
+static const uint32_t kMsgSeedAck          = 0x1806dU;
+
+static const uint32_t kRxVersion           = 0x10002U;
+static const uint32_t kRxMdInfo            = 0x10004U;
+static const uint32_t kRxVideoInitDone     = 0x10008U;
+static const uint32_t kRxMdModuleStatus    = 0x10026U;
+static const uint32_t kRxProof             = 0x10049U;
+static const uint32_t kRxEligibility       = 0x1004bU;
+static const uint32_t kRxEncryptReady      = 0x10051U;
+static const uint32_t kRxRsaRequest        = 0x1006aU;
+static const uint32_t kRxEncryptedSeed     = 0x1006cU;
+static const uint32_t kRxMdEncryptReady    = 0x1006eU;
+
+static const uint32_t kMsgVideoChunk       = 0x20001U;
+static const uint32_t kMsgTouchDown        = 0x68002U;
+static const uint32_t kMsgTouchUp          = 0x68003U;
+static const uint32_t kMsgTouchMove        = 0x68004U;
+static const uint32_t kMsgHardKey          = 0x68008U;
+
+static const size_t kMaxSmallBody = 0x7fffU;
+static const size_t kMaxMediaBody = 0x200000U; // 2 MB
+
+bool is_eight_byte_channel(int ch) {
+    return (ch == CL_CH_CMD || ch == CL_CH_TOUCH || ch == CL_CH_DATA);
+}
+
+const char* ch_name(int ch) {
+    static const char* kNames[CL_CH_COUNT] = {"CMD", "VIDEO", "MEDIA", "TTS", "VR", "TOUCH", "DATA"};
+    return (ch >= 0 && ch < CL_CH_COUNT) ? kNames[ch] : "?";
+}
+
+uint16_t read_be16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+void write_be16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xffU);
+    p[1] = static_cast<uint8_t>(v & 0xffU);
+}
+
+void write_be32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xffU);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xffU);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xffU);
+    p[3] = static_cast<uint8_t>(v & 0xffU);
+}
+
+// Minimal Protobuf wire writer
+void pb_varint(std::vector<uint8_t>& out, uint64_t v) {
+    while (true) {
+        if ((v & ~0x7fULL) == 0ULL) {
+            out.push_back(static_cast<uint8_t>(v));
+            return;
+        }
+        out.push_back(static_cast<uint8_t>((v & 0x7fULL) | 0x80ULL));
+        v >>= 7;
+    }
+}
+
+void pb_u32(std::vector<uint8_t>& out, uint32_t field, uint64_t val) {
+    pb_varint(out, (static_cast<uint64_t>(field) << 3) | 0ULL);
+    pb_varint(out, val);
+}
+
+void pb_bytes(std::vector<uint8_t>& out, uint32_t field, const void* data, size_t len) {
+    pb_varint(out, (static_cast<uint64_t>(field) << 3) | 2ULL);
+    pb_varint(out, static_cast<uint64_t>(len));
+    if (len > 0 && data) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        out.insert(out.end(), p, p + len);
+    }
+}
+
+void pb_str(std::vector<uint8_t>& out, uint32_t field, const std::string& s) {
+    pb_bytes(out, field, s.data(), s.size());
+}
+
+bool pb_read_varint(const uint8_t* b, size_t len, size_t& pos, uint64_t& val) {
+    val = 0;
+    unsigned shift = 0;
+    while (pos < len && shift < 64) {
+        uint8_t x = b[pos++];
+        val |= static_cast<uint64_t>(x & 0x7fU) << shift;
+        if ((x & 0x80U) == 0) return true;
+        shift += 7;
+    }
+    return false;
+}
+
+bool pb_extract_field1_bytes(const uint8_t* b, size_t len, std::vector<uint8_t>& out) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pb_read_varint(b, len, pos, tag)) return false;
+        uint32_t field = static_cast<uint32_t>(tag >> 3);
+        uint32_t wire  = static_cast<uint32_t>(tag & 7ULL);
+        if (wire == 0) {
+            uint64_t dummy = 0;
+            if (!pb_read_varint(b, len, pos, dummy)) return false;
+        } else if (wire == 2) {
+            uint64_t flen = 0;
+            if (!pb_read_varint(b, len, pos, flen) || pos + flen > len) return false;
+            if (field == 1) {
+                out.assign(b + pos, b + pos + static_cast<size_t>(flen));
+                return true;
+            }
+            pos += static_cast<size_t>(flen);
+        } else if (wire == 5) {
+            if (pos + 4 > len) return false;
+            pos += 4;
+        } else if (wire == 1) {
+            if (pos + 8 > len) return false;
+            pos += 8;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool is_annexb_start(const uint8_t* b, size_t len) {
+    if (!b || len < 3) return false;
+    if (b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x01) return true;
+    return (len >= 4 && b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x00 && b[3] == 0x01);
+}
+
+bool has_h264_idr_nal(const uint8_t* b, size_t len) {
+    for (size_t i = 0; i + 4 < len; ++i) {
+        if (b[i] == 0x00 && b[i + 1] == 0x00) {
+            size_t nal_off = 0;
+            if (b[i + 2] == 0x01) nal_off = i + 3;
+            else if (b[i + 2] == 0x00 && b[i + 3] == 0x01) nal_off = i + 4;
+            if (nal_off > 0 && nal_off < len) {
+                uint8_t nt = b[nal_off] & 0x1fU;
+                if (nt == 5) return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::string hex_preview(const uint8_t* b, size_t len, size_t max_bytes = 24) {
+    static const char kHex[] = "0123456789abcdef";
+    size_t n = len < max_bytes ? len : max_bytes;
+    std::string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s.push_back(kHex[(b[i] >> 4) & 0xf]);
+        s.push_back(kHex[b[i] & 0xf]);
+    }
+    return s;
+}
+
+int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool send_all_fd(int fd, const uint8_t* data, size_t len) {
+    if (fd < 0) return false;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, data + sent, len - sent, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool recv_exact_fd(int fd, uint8_t* dst, size_t len, volatile bool* running_flag) {
+    size_t got = 0;
+    while (got < len) {
+        if (running_flag && !(*running_flag)) return false;
+        ssize_t n = ::recv(fd, dst + got, len - got, 0);
+        if (n == 0) return false; // EOF
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int create_listen_socket(uint16_t port) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port);
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 ||
+        ::listen(fd, 2) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void tune_stream_socket(int fd, int ch) {
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    int rcvbuf = (ch == CL_CH_VIDEO) ? (2 * 1024 * 1024) : (256 * 1024);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    struct timeval tv;
+    tv.tv_sec  = 3;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+int connect_with_timeout(const std::string& ip, uint16_t port, int timeout_ms) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(port);
+    if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+        ::close(fd);
+        return -1;
+    }
+
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = ::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+        ::close(fd);
+        return -1;
+    }
+
+    if (rc < 0) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval tv;
+        tv.tv_sec  = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        int sr = ::select(fd + 1, nullptr, &wfds, nullptr, &tv);
+        if (sr <= 0) {
+            ::close(fd);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
+            ::close(fd);
+            return -1;
+        }
+    }
+
+    ::fcntl(fd, F_SETFL, flags);
+    return fd;
+}
+
+// Parse /var/opt/conn/dhcpd.wfd0.leases for active phone IP addresses on BMW wfd0
+std::vector<std::string> collect_wfd_lease_ips() {
+    std::vector<std::string> ips;
+    FILE* fp = std::fopen("/var/opt/conn/dhcpd.wfd0.leases", "r");
+    if (!fp) return ips;
+    char line[256];
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strncmp(line, "lease ", 6) == 0) {
+            char ip_buf[64];
+            if (std::sscanf(line + 6, "%63s", ip_buf) == 1) {
+                std::string ip(ip_buf);
+                bool dup = false;
+                for (size_t i = 0; i < ips.size(); ++i) {
+                    if (ips[i] == ip) { dup = true; break; }
+                }
+                if (!dup) ips.push_back(ip);
+            }
+        }
+    }
+    std::fclose(fp);
+    return ips;
+}
+
+#ifdef CARLINK_USE_MBEDTLS
+bool aes_ecb_pkcs5_encrypt(const std::vector<uint8_t>& key,
+                           const uint8_t* plain, size_t len,
+                           std::vector<uint8_t>& out) {
+    if (key.size() != 16 && key.size() != 24 && key.size() != 32) return false;
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+    if (mbedtls_aes_setkey_enc(&ctx, key.data(), static_cast<unsigned int>(key.size() * 8)) != 0) {
+        mbedtls_aes_free(&ctx);
+        return false;
+    }
+    size_t pad = 16 - (len % 16);
+    std::vector<uint8_t> padded(len + pad, static_cast<uint8_t>(pad));
+    if (len > 0 && plain) {
+        std::memcpy(padded.data(), plain, len);
+    }
+    out.resize(padded.size());
+    for (size_t off = 0; off < padded.size(); off += 16) {
+        mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, padded.data() + off, out.data() + off);
+    }
+    mbedtls_aes_free(&ctx);
+    return true;
+}
+
+bool aes_ecb_decrypt_raw(const std::vector<uint8_t>& key,
+                         const uint8_t* cipher, size_t len,
+                         std::vector<uint8_t>& out) {
+    if ((key.size() != 16 && key.size() != 24 && key.size() != 32) ||
+        !cipher || len == 0 || (len % 16) != 0) {
+        return false;
+    }
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+    if (mbedtls_aes_setkey_dec(&ctx, key.data(), static_cast<unsigned int>(key.size() * 8)) != 0) {
+        mbedtls_aes_free(&ctx);
+        return false;
+    }
+    out.resize(len);
+    for (size_t off = 0; off < len; off += 16) {
+        mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_DECRYPT, cipher + off, out.data() + off);
+    }
+    mbedtls_aes_free(&ctx);
+    return true;
+}
+
+bool aes_ecb_pkcs5_decrypt(const std::vector<uint8_t>& key,
+                           const uint8_t* cipher, size_t len,
+                           std::vector<uint8_t>& out) {
+    if (!aes_ecb_decrypt_raw(key, cipher, len, out)) return false;
+    uint8_t pad = out.back();
+    if (pad == 0 || pad > 16 || pad > out.size()) return false;
+    for (size_t i = out.size() - pad; i < out.size(); ++i) {
+        if (out[i] != pad) return false;
+    }
+    out.resize(out.size() - pad);
+    return true;
+}
+
+bool normalize_aes_key(const uint8_t* raw, size_t len, std::vector<uint8_t>& key_out) {
+    if (!raw || len == 0) return false;
+    if (len == 16 || len == 24 || len == 32) {
+        key_out.assign(raw, raw + len);
+        return true;
+    }
+    // Trim whitespace for ASCII hex or Base64
+    std::string s(reinterpret_cast<const char*>(raw), len);
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+        s.erase(s.begin());
+    }
+    if (s.size() == 32 || s.size() == 48 || s.size() == 64) {
+        std::vector<uint8_t> hex_bytes;
+        hex_bytes.reserve(s.size() / 2);
+        bool all_hex = true;
+        for (size_t i = 0; i < s.size(); i += 2) {
+            int hi = hex_nibble(s[i]);
+            int lo = hex_nibble(s[i + 1]);
+            if (hi < 0 || lo < 0) { all_hex = false; break; }
+            hex_bytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+        }
+        if (all_hex) {
+            key_out.swap(hex_bytes);
+            return true;
+        }
+    }
+    std::vector<uint8_t> b64(s.size() + 16);
+    size_t olen = 0;
+    if (mbedtls_base64_decode(b64.data(), b64.size(), &olen,
+                              reinterpret_cast<const unsigned char*>(s.data()), s.size()) == 0) {
+        if (olen == 16 || olen == 24 || olen == 32) {
+            key_out.assign(b64.begin(), b64.begin() + olen);
+            return true;
+        }
+    }
+    if (len >= 16) {
+        key_out.assign(raw, raw + 16);
+        return true;
+    }
+    return false;
+}
+#endif
+
+} // namespace
+
+struct CarlifeHuServer::Impl {
+    DaemonConfig        cfg;
+    CarlifeHuCallbacks  cbs;
+
+    volatile bool       running;
+    volatile bool       session_active;
+    volatile bool       handshake_done;
+    int                 listen_fds[CL_CH_COUNT];
+    int                 sock_fds[CL_CH_COUNT];
+    pthread_t           main_thread;
+    bool                main_thread_started;
+    pthread_t           rsa_thread;
+    bool                rsa_thread_started;
+
+    pthread_mutex_t     tx_mu;
+    pthread_mutex_t     crypto_mu;
+    pthread_mutex_t     rsa_mu;
+
+    bool                cmd_encrypted;
+    int                 video_crypto; // 0=unknown, 1=pkcs5, 2=plain, 3=nopad
+    std::vector<uint8_t> aes_key;
+    uint64_t            video_chunks;
+
+#ifdef CARLINK_USE_MBEDTLS
+    mbedtls_entropy_context  entropy;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_pk_context       rsa_pk;
+    bool                     rsa_ready;
+    std::string              rsa_pub_b64;
+#endif
+
+    Impl(const DaemonConfig& c, const CarlifeHuCallbacks& cb)
+        : cfg(c),
+          cbs(cb),
+          running(false),
+          session_active(false),
+          handshake_done(false),
+          main_thread_started(false),
+          rsa_thread_started(false),
+          cmd_encrypted(false),
+          video_crypto(0),
+          video_chunks(0)
+#ifdef CARLINK_USE_MBEDTLS
+          , rsa_ready(false)
+#endif
+    {
+        for (int i = 0; i < CL_CH_COUNT; ++i) {
+            listen_fds[i] = -1;
+            sock_fds[i]   = -1;
+        }
+        pthread_mutex_init(&tx_mu, nullptr);
+        pthread_mutex_init(&crypto_mu, nullptr);
+        pthread_mutex_init(&rsa_mu, nullptr);
+#ifdef CARLINK_USE_MBEDTLS
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&drbg);
+        mbedtls_pk_init(&rsa_pk);
+        const char* pers = "nbt-carlink-carlife-rsa2048";
+        mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                              reinterpret_cast<const unsigned char*>(pers), std::strlen(pers));
+#endif
+    }
+
+    ~Impl() {
+        stop_all();
+#ifdef CARLINK_USE_MBEDTLS
+        mbedtls_pk_free(&rsa_pk);
+        mbedtls_ctr_drbg_free(&drbg);
+        mbedtls_entropy_free(&entropy);
+#endif
+        pthread_mutex_destroy(&tx_mu);
+        pthread_mutex_destroy(&crypto_mu);
+        pthread_mutex_destroy(&rsa_mu);
+    }
+
+    bool ensure_rsa_keypair() {
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&rsa_mu);
+        if (rsa_ready) {
+            pthread_mutex_unlock(&rsa_mu);
+            return true;
+        }
+        mbedtls_pk_free(&rsa_pk);
+        mbedtls_pk_init(&rsa_pk);
+        int rc = mbedtls_pk_setup(&rsa_pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
+        if (rc == 0) {
+            rc = mbedtls_rsa_gen_key(mbedtls_pk_rsa(rsa_pk), mbedtls_ctr_drbg_random, &drbg, 2048, 65537);
+        }
+        if (rc != 0) {
+            std::fprintf(stderr, "[CARLIFE] RSA-2048 keygen failed: -0x%04x\n", static_cast<unsigned>(-rc));
+            pthread_mutex_unlock(&rsa_mu);
+            return false;
+        }
+        unsigned char der_buf[1024];
+        int der_len = mbedtls_pk_write_pubkey_der(&rsa_pk, der_buf, sizeof(der_buf));
+        if (der_len <= 0) {
+            std::fprintf(stderr, "[CARLIFE] RSA pubkey DER write failed: -0x%04x\n",
+                         static_cast<unsigned>(-der_len));
+            pthread_mutex_unlock(&rsa_mu);
+            return false;
+        }
+        const unsigned char* der_start = der_buf + sizeof(der_buf) - der_len;
+        unsigned char b64_buf[1024];
+        size_t b64_len = 0;
+        rc = mbedtls_base64_encode(b64_buf, sizeof(b64_buf), &b64_len, der_start, static_cast<size_t>(der_len));
+        if (rc != 0) {
+            pthread_mutex_unlock(&rsa_mu);
+            return false;
+        }
+        rsa_pub_b64.assign(reinterpret_cast<const char*>(b64_buf), b64_len);
+        rsa_ready = true;
+        std::printf("[CARLIFE] Pre-warmed ephemeral RSA-2048 keypair (X.509 b64=%u chars)\n",
+                    static_cast<unsigned>(rsa_pub_b64.size()));
+        pthread_mutex_unlock(&rsa_mu);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    static void* rsa_warmup_entry(void* arg) {
+        Impl* self = static_cast<Impl*>(arg);
+        self->ensure_rsa_keypair();
+        return nullptr;
+    }
+
+    void close_session_sockets() {
+        for (int i = 0; i < CL_CH_COUNT; ++i) {
+            if (sock_fds[i] >= 0) {
+                ::shutdown(sock_fds[i], SHUT_RDWR);
+                ::close(sock_fds[i]);
+                sock_fds[i] = -1;
+            }
+        }
+    }
+
+    void stop_all() {
+        running = false;
+        session_active = false;
+        close_session_sockets();
+        for (int i = 0; i < CL_CH_COUNT; ++i) {
+            if (listen_fds[i] >= 0) {
+                ::shutdown(listen_fds[i], SHUT_RDWR);
+                ::close(listen_fds[i]);
+                listen_fds[i] = -1;
+            }
+        }
+        if (main_thread_started) {
+            pthread_join(main_thread, nullptr);
+            main_thread_started = false;
+        }
+        if (rsa_thread_started) {
+            pthread_join(rsa_thread, nullptr);
+            rsa_thread_started = false;
+        }
+    }
+
+    bool send_frame(int ch, uint32_t msg_id, const uint8_t* body, size_t len) {
+        pthread_mutex_lock(&tx_mu);
+        int fd = sock_fds[ch];
+        if (fd < 0) {
+            pthread_mutex_unlock(&tx_mu);
+            return false;
+        }
+        bool is8 = is_eight_byte_channel(ch);
+        size_t hdr_len = is8 ? 8 : 12;
+        std::vector<uint8_t> pkt(hdr_len + len);
+        if (is8) {
+            if (len > 0xffffU) {
+                pthread_mutex_unlock(&tx_mu);
+                return false;
+            }
+            write_be16(&pkt[0], static_cast<uint16_t>(len));
+            write_be16(&pkt[2], 0);
+            write_be32(&pkt[4], msg_id);
+        } else {
+            write_be32(&pkt[0], static_cast<uint32_t>(len));
+            write_be32(&pkt[4], static_cast<uint32_t>(std::time(nullptr)));
+            write_be32(&pkt[8], msg_id);
+        }
+        if (len > 0 && body) {
+            std::memcpy(&pkt[hdr_len], body, len);
+        }
+        bool ok = send_all_fd(fd, pkt.data(), pkt.size());
+        pthread_mutex_unlock(&tx_mu);
+        return ok;
+    }
+
+    bool send_cmd_reply(uint32_t msg_id, const std::vector<uint8_t>& body, const char* desc) {
+        std::vector<uint8_t> wire = body;
+        bool enc = false;
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&crypto_mu);
+        if (cmd_encrypted && !aes_key.empty()) {
+            std::vector<uint8_t> c;
+            if (aes_ecb_pkcs5_encrypt(aes_key, body.data(), body.size(), c)) {
+                wire.swap(c);
+                enc = true;
+            }
+        }
+        pthread_mutex_unlock(&crypto_mu);
+#endif
+        bool ok = send_frame(CL_CH_CMD, msg_id, wire.data(), wire.size());
+        std::printf("[CARLIFE-CMD] TX 0x%x (%s) %uB %s -> %s\n",
+                    msg_id, desc, static_cast<unsigned>(wire.size()),
+                    enc ? "AES" : "plain", ok ? "OK" : "FAIL");
+        return ok;
+    }
+
+    std::vector<uint8_t> cmd_decrypt_if_needed(const std::vector<uint8_t>& body) {
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&crypto_mu);
+        bool enc = cmd_encrypted && !aes_key.empty();
+        std::vector<uint8_t> k = aes_key;
+        pthread_mutex_unlock(&crypto_mu);
+        if (enc && !body.empty() && (body.size() % 16) == 0) {
+            std::vector<uint8_t> plain;
+            if (aes_ecb_pkcs5_decrypt(k, body.data(), body.size(), plain)) {
+                return plain;
+            }
+        }
+#endif
+        return body;
+    }
+
+    std::string generate_md_nonce() {
+        uint8_t rnd[16];
+#ifdef CARLINK_USE_MBEDTLS
+        mbedtls_ctr_drbg_random(&drbg, rnd, sizeof(rnd));
+#else
+        for (size_t i = 0; i < sizeof(rnd); ++i) rnd[i] = static_cast<uint8_t>(std::rand() & 0xff);
+#endif
+        return std::string("2.0;") + hex_preview(rnd, sizeof(rnd), sizeof(rnd));
+    }
+
+    void handle_cmd_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
+        std::printf("[CARLIFE-CMD] RX 0x%x (%uB) head=%s\n",
+                    msg_id, static_cast<unsigned>(body.size()),
+                    hex_preview(body.data(), body.size(), 16).c_str());
+
+        switch (msg_id) {
+        case kRxVersion:
+        case 0x10018U:
+        case 0x1001bU:
+        case 0x10022U:
+        case 0x10031U:
+        case 0x10035U:
+        case 0x10036U:
+        case kRxEncryptReady:
+            // Informational notifications; no reply needed
+            break;
+
+        case kRxEligibility: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-CMD] 0x1004b eligibility plain=%s\n",
+                        hex_preview(plain.data(), plain.size(), 24).c_str());
+            break;
+        }
+
+        case kRxMdModuleStatus: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-CMD] 0x10026 MD module status (%uB)\n",
+                        static_cast<unsigned>(plain.size()));
+            break;
+        }
+
+        case kRxMdInfo: {
+            // Send 0x18048 MD_INFO_ACK ("2.0;" + 32 hex chars -> 38 bytes total for OPPO Car+)
+            std::string nonce = generate_md_nonce();
+            std::vector<uint8_t> ack;
+            pb_str(ack, 1, nonce);
+            send_cmd_reply(kMsgMdInfoAck, ack, "MD_INFO_ACK");
+            break;
+        }
+
+        case kRxProof: {
+            // 1) 0x1804a Proof PASSED
+            std::vector<uint8_t> passed;
+            pb_u32(passed, 1, 1);
+            send_cmd_reply(kMsgProofResult, passed, "PROOF_PASSED");
+
+            // 2) 0x18003 CarlifeDeviceInfo (field 24 carlifeversion is mandatory!)
+            std::vector<uint8_t> dev;
+            pb_str(dev, 1, "Android");
+            pb_str(dev, 4, "Baidu");
+            pb_str(dev, 14, cfg.device_name[0] ? std::string(cfg.device_name) : std::string("BMW-CarLink"));
+            pb_str(dev, 20, "37");
+            pb_u32(dev, 21, 37);
+            pb_str(dev, 24, "4.1.9.3");
+            send_cmd_reply(kMsgReceiverInfo, dev, "DEVICE_INFO");
+
+            // 3) 0x18027 CarlifeStatisticsInfo (channel must match 2\d{7} and != 20000000)
+            std::vector<uint8_t> st;
+            pb_str(st, 1, "nbt-carlink-hu");
+            pb_str(st, 2, "4.1.9.3");
+            pb_u32(st, 3, 1);
+            pb_str(st, 4, "20011100");
+            pb_u32(st, 5, 1);
+            pb_u32(st, 6, 0);
+            pb_u32(st, 7, 0);
+            send_cmd_reply(kMsgChannelInfo, st, "CHANNEL_INFO");
+
+            // 4) 0x18052 FeatureConfig: CONTENT_ENCRYPTION=1 + DISABLE_RESOLUTION_OPTION=1
+            std::vector<uint8_t> e1, e2, feat;
+            pb_str(e1, 1, "CONTENT_ENCRYPTION");
+            pb_u32(e1, 2, 1);
+            pb_str(e2, 1, "DISABLE_RESOLUTION_OPTION");
+            pb_u32(e2, 2, 1);
+            pb_u32(feat, 1, 2);
+            pb_bytes(feat, 2, e1.data(), e1.size());
+            pb_bytes(feat, 2, e2.data(), e2.size());
+            send_cmd_reply(kMsgCapability, feat, "FEATURE_CONFIG");
+            break;
+        }
+
+        case kRxRsaRequest: {
+#ifdef CARLINK_USE_MBEDTLS
+            if (!ensure_rsa_keypair()) {
+                std::fprintf(stderr, "[CARLIFE-CMD] Cannot answer 0x1006a: RSA keypair unavailable\n");
+                break;
+            }
+            std::vector<uint8_t> pub_pb;
+            pthread_mutex_lock(&rsa_mu);
+            pb_str(pub_pb, 1, rsa_pub_b64);
+            pthread_mutex_unlock(&rsa_mu);
+            send_cmd_reply(kMsgRsaKey, pub_pb, "RSA_PUBKEY");
+#else
+            std::fprintf(stderr, "[CARLIFE-CMD] Built without mbedTLS; cannot answer 0x1006a\n");
+#endif
+            break;
+        }
+
+        case kRxEncryptedSeed: {
+#ifdef CARLINK_USE_MBEDTLS
+            std::vector<uint8_t> cipher;
+            std::vector<uint8_t> f1;
+            if (pb_extract_field1_bytes(body.data(), body.size(), f1)) {
+                if (f1.size() == 256) {
+                    cipher = f1;
+                } else {
+                    std::string s(reinterpret_cast<const char*>(f1.data()), f1.size());
+                    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+                    std::vector<uint8_t> dec(s.size() + 16);
+                    size_t olen = 0;
+                    if (mbedtls_base64_decode(dec.data(), dec.size(), &olen,
+                                              reinterpret_cast<const unsigned char*>(s.data()), s.size()) == 0 &&
+                        olen == 256) {
+                        cipher.assign(dec.begin(), dec.begin() + olen);
+                    }
+                }
+            }
+            if (cipher.size() != 256 && body.size() == 256) {
+                cipher = body;
+            }
+
+            bool key_ok = false;
+            if (cipher.size() == 256) {
+                unsigned char plain[256];
+                size_t olen = 0;
+                pthread_mutex_lock(&rsa_mu);
+                int rc = mbedtls_rsa_pkcs1_decrypt(mbedtls_pk_rsa(rsa_pk),
+                                                   mbedtls_ctr_drbg_random, &drbg,
+                                                   MBEDTLS_RSA_PRIVATE,
+                                                   &olen, cipher.data(), plain, sizeof(plain));
+                pthread_mutex_unlock(&rsa_mu);
+                if (rc == 0 && olen > 0) {
+                    std::vector<uint8_t> key;
+                    if (normalize_aes_key(plain, olen, key)) {
+                        pthread_mutex_lock(&crypto_mu);
+                        aes_key = key;
+                        pthread_mutex_unlock(&crypto_mu);
+                        key_ok = true;
+                        std::printf("[CARLIFE-RSA] Decrypted AES content key (%uB -> normalized %uB)\n",
+                                    static_cast<unsigned>(olen), static_cast<unsigned>(key.size()));
+                    }
+                } else {
+                    std::fprintf(stderr, "[CARLIFE-RSA] RSA PKCS#1 decrypt failed: -0x%04x\n",
+                                 static_cast<unsigned>(-rc));
+                }
+            } else {
+                std::fprintf(stderr, "[CARLIFE-RSA] Unexpected 0x1006c payload size (%uB)\n",
+                             static_cast<unsigned>(body.size()));
+            }
+
+            // 0x1806d SEED_ACK is sent BEFORE flipping cmd_encrypted = true!
+            std::vector<uint8_t> empty;
+            send_cmd_reply(kMsgSeedAck, empty, "SEED_ACK");
+
+            pthread_mutex_lock(&crypto_mu);
+            cmd_encrypted = key_ok;
+            pthread_mutex_unlock(&crypto_mu);
+            std::printf("[CARLIFE-AES] Content encryption %s\n", key_ok ? "ENABLED" : "DISABLED");
+#endif
+            break;
+        }
+
+        case kRxMdEncryptReady: {
+            uint32_t w   = cfg.width > 0 ? cfg.width : 800;
+            uint32_t h   = cfg.height > 0 ? cfg.height : 480;
+            uint32_t fps = cfg.fps > 0 ? cfg.fps : 30;
+            std::vector<uint8_t> fmt;
+            pb_u32(fmt, 1, w);
+            pb_u32(fmt, 2, h);
+            pb_u32(fmt, 3, fps);
+            std::printf("[CARLIFE-CMD] Requesting BMW CID encode format %ux%u@%ufps\n", w, h, fps);
+            send_cmd_reply(kMsgVideoEncoderInit, fmt, "VIDEO_ENCODER_INIT");
+            break;
+        }
+
+        case kRxVideoInitDone: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            // Parse optional {1:w, 2:h, 3:fps}
+            uint32_t rw = 0, rh = 0, rfps = 0;
+            size_t pos = 0;
+            while (pos < plain.size()) {
+                uint64_t tag = 0, val = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
+                if ((tag & 7ULL) != 0) break;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, val)) break;
+                uint32_t f = static_cast<uint32_t>(tag >> 3);
+                if (f == 1) rw = static_cast<uint32_t>(val);
+                else if (f == 2) rh = static_cast<uint32_t>(val);
+                else if (f == 3) rfps = static_cast<uint32_t>(val);
+            }
+            std::printf("[CARLIFE-CMD] Peer VIDEO_INIT_DONE: %ux%u@%ufps\n", rw, rh, rfps);
+
+            // 0x18009 VIDEO_ACK ignites OPPO Car+ H.264 encoder!
+            std::vector<uint8_t> empty;
+            send_cmd_reply(kMsgVideoAck, empty, "VIDEO_ACK");
+            handshake_done = true;
+            std::printf("[CARLIFE] *** Handshake complete! Waiting for OPPO Car+ H.264 video stream ***\n");
+            if (cbs.on_state_changed) {
+                cbs.on_state_changed(STATE_STREAMING, "OPPO_CARLIFE_STREAMING");
+            }
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+
+    void handle_video_chunk(uint32_t ts, const std::vector<uint8_t>& body) {
+        if (body.empty()) return;
+        const uint8_t* ptr = body.data();
+        size_t len = body.size();
+        std::vector<uint8_t> decrypted;
+
+#ifdef CARLINK_USE_MBEDTLS
+        if (video_crypto != 2) {
+            if (video_crypto == 0 && is_annexb_start(ptr, len)) {
+                video_crypto = 2;
+                std::printf("[CARLIFE-VID] VIDEO channel is plaintext Annex-B\n");
+            } else if ((len % 16) == 0) {
+                pthread_mutex_lock(&crypto_mu);
+                std::vector<uint8_t> k = aes_key;
+                pthread_mutex_unlock(&crypto_mu);
+                if (!k.empty()) {
+                    if (video_crypto == 0) {
+                        std::vector<uint8_t> p5, np;
+                        if (aes_ecb_pkcs5_decrypt(k, ptr, len, p5) && is_annexb_start(p5.data(), p5.size())) {
+                            video_crypto = 1;
+                            decrypted.swap(p5);
+                            std::printf("[CARLIFE-VID] VIDEO channel is AES/ECB/PKCS5Padding\n");
+                        } else if (aes_ecb_decrypt_raw(k, ptr, len, np) && is_annexb_start(np.data(), np.size())) {
+                            video_crypto = 3;
+                            decrypted.swap(np);
+                            std::printf("[CARLIFE-VID] VIDEO channel is AES/ECB/NoPadding\n");
+                        }
+                    } else if (video_crypto == 1) {
+                        if (!aes_ecb_pkcs5_decrypt(k, ptr, len, decrypted)) {
+                            aes_ecb_decrypt_raw(k, ptr, len, decrypted);
+                        }
+                    } else if (video_crypto == 3) {
+                        aes_ecb_decrypt_raw(k, ptr, len, decrypted);
+                    }
+                    if (!decrypted.empty()) {
+                        ptr = decrypted.data();
+                        len = decrypted.size();
+                    }
+                }
+            }
+        }
+#endif
+
+        video_chunks++;
+        if (video_chunks <= 5 || (video_chunks % 300) == 0) {
+            std::printf("[CARLIFE-VID] chunk #%llu len=%uB head=%s idr=%d\n",
+                        static_cast<unsigned long long>(video_chunks),
+                        static_cast<unsigned>(len),
+                        hex_preview(ptr, len, 12).c_str(),
+                        has_h264_idr_nal(ptr, len) ? 1 : 0);
+        }
+
+        if (cbs.on_video_frame) {
+            media::AccessUnit au;
+            au.pts_90khz   = static_cast<uint64_t>(ts) * 90ULL;
+            au.is_keyframe = has_h264_idr_nal(ptr, len);
+            au.data.assign(ptr, ptr + len);
+            cbs.on_video_frame(au);
+        }
+    }
+
+    struct ReaderArg {
+        Impl* self;
+        int   ch;
+        int   fd;
+    };
+
+    static void* channel_reader_entry(void* p) {
+        ReaderArg* arg = static_cast<ReaderArg*>(p);
+        Impl* self = arg->self;
+        int ch = arg->ch;
+        int fd = arg->fd;
+        delete arg;
+
+        bool is8 = is_eight_byte_channel(ch);
+        size_t hdr_len = is8 ? 8 : 12;
+        size_t max_body = is8 ? kMaxSmallBody : kMaxMediaBody;
+        uint8_t hdr[12];
+        std::vector<uint8_t> body;
+
+        while (self->running && self->session_active) {
+            if (!recv_exact_fd(fd, hdr, hdr_len, &self->session_active)) {
+                break;
+            }
+            uint32_t blen   = is8 ? read_be16(&hdr[0]) : read_be32(&hdr[0]);
+            uint32_t ts     = is8 ? 0 : read_be32(&hdr[4]);
+            uint32_t msg_id = is8 ? read_be32(&hdr[4]) : read_be32(&hdr[8]);
+
+            if (blen > max_body) {
+                std::fprintf(stderr, "[CARLIFE] %s invalid body len %u > %u\n",
+                             ch_name(ch), blen, static_cast<unsigned>(max_body));
+                break;
+            }
+            body.resize(blen);
+            if (blen > 0 && !recv_exact_fd(fd, body.data(), blen, &self->session_active)) {
+                break;
+            }
+
+            if (ch == CL_CH_CMD) {
+                self->handle_cmd_frame(msg_id, body);
+            } else if (ch == CL_CH_VIDEO) {
+                if (msg_id == kMsgVideoChunk) {
+                    self->handle_video_chunk(ts, body);
+                }
+            } else if ((ch == CL_CH_MEDIA || ch == CL_CH_TTS) && self->cbs.on_audio_pcm && !body.empty()) {
+                self->cbs.on_audio_pcm(body.data(), body.size(), ch);
+            }
+        }
+
+        std::printf("[CARLIFE] Channel %s reader ended\n", ch_name(ch));
+        if (ch == CL_CH_CMD || ch == CL_CH_VIDEO) {
+            // Core channel closed -> tear down session so next round reconnects cleanly
+            self->session_active = false;
+        }
+        return nullptr;
+    }
+
+    void run_active_session(const char* mode_label) {
+        pthread_mutex_lock(&crypto_mu);
+        cmd_encrypted = false;
+        video_crypto  = 0;
+        aes_key.clear();
+        pthread_mutex_unlock(&crypto_mu);
+        handshake_done = false;
+        video_chunks   = 0;
+        session_active = true;
+
+        std::printf("[CARLIFE] === Session started (%s) ===\n", mode_label);
+        if (cbs.on_state_changed) {
+            cbs.on_state_changed(STATE_WIFI_HANDOVER, "CARLIFE_CONNECTED");
+        }
+
+        // Start 7 channel reader threads
+        pthread_t tids[CL_CH_COUNT];
+        bool tid_ok[CL_CH_COUNT];
+        for (int i = 0; i < CL_CH_COUNT; ++i) {
+            tid_ok[i] = false;
+            if (sock_fds[i] >= 0) {
+                tune_stream_socket(sock_fds[i], i);
+                ReaderArg* arg = new ReaderArg{this, i, sock_fds[i]};
+                if (pthread_create(&tids[i], nullptr, &Impl::channel_reader_entry, arg) == 0) {
+                    tid_ok[i] = true;
+                } else {
+                    delete arg;
+                }
+            }
+        }
+
+        // Kick off CarLife+ handshake: 0x18001 hello = {1: 4, 2: 0} -> 08 04 10 00
+        std::vector<uint8_t> hello;
+        pb_u32(hello, 1, 4);
+        pb_u32(hello, 2, 0);
+        send_cmd_reply(kMsgHello, hello, "HELLO_v4");
+
+        // Wait until CMD/VIDEO drops or daemon stops
+        while (running && session_active) {
+            ::usleep(200000);
+        }
+
+        session_active = false;
+        close_session_sockets();
+        for (int i = 0; i < CL_CH_COUNT; ++i) {
+            if (tid_ok[i]) {
+                pthread_join(tids[i], nullptr);
+            }
+        }
+
+        handshake_done = false;
+        std::printf("[CARLIFE] === Session ended (videoChunks=%llu) ===\n",
+                    static_cast<unsigned long long>(video_chunks));
+        if (cbs.on_state_changed) {
+            cbs.on_state_changed(STATE_IDLE, "CARLIFE_DISCONNECTED");
+        }
+    }
+
+    bool try_direct_connect(const std::string& ip) {
+        int cmd_fd = connect_with_timeout(ip, kCarlifeDirectPorts[CL_CH_CMD], 180);
+        if (cmd_fd < 0) return false;
+
+        std::printf("[CARLIFE] Direct probe hit %s:7240! Connecting all 7 channels...\n", ip.c_str());
+        sock_fds[CL_CH_CMD] = cmd_fd;
+        int ok_cnt = 1;
+        for (int i = 1; i < CL_CH_COUNT; ++i) {
+            int fd = connect_with_timeout(ip, kCarlifeDirectPorts[i], 500);
+            if (fd >= 0) {
+                sock_fds[i] = fd;
+                ok_cnt++;
+            }
+        }
+        if (sock_fds[CL_CH_VIDEO] < 0) {
+            close_session_sockets();
+            return false;
+        }
+        std::printf("[CARLIFE] Direct connected %d/7 channels to %s\n", ok_cnt, ip.c_str());
+        return true;
+    }
+
+    static void* main_loop_entry(void* arg) {
+        Impl* self = static_cast<Impl*>(arg);
+        self->main_loop();
+        return nullptr;
+    }
+
+    void main_loop() {
+        for (int i = 0; i < CL_CH_COUNT; ++i) {
+            listen_fds[i] = create_listen_socket(kCarlifeBridgePorts[i]);
+            if (listen_fds[i] < 0) {
+                std::fprintf(stderr, "[CARLIFE] Failed to bind bridge port %u: %s\n",
+                             kCarlifeBridgePorts[i], std::strerror(errno));
+            }
+        }
+        std::printf("[CARLIFE] Ready. Bridge listen=:17240..19440 | Direct probe=wfd0 leases:7240\n");
+
+        time_t last_direct_scan = 0;
+        time_t bridge_first_ts  = 0;
+
+        while (running) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            int max_fd = -1;
+            for (int i = 0; i < CL_CH_COUNT; ++i) {
+                if (listen_fds[i] >= 0) {
+                    FD_SET(listen_fds[i], &rfds);
+                    if (listen_fds[i] > max_fd) max_fd = listen_fds[i];
+                }
+            }
+
+            struct timeval tv;
+            tv.tv_sec  = 0;
+            tv.tv_usec = 300000;
+            int sr = ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
+            if (sr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+
+            time_t now = std::time(nullptr);
+            if (sr > 0) {
+                for (int i = 0; i < CL_CH_COUNT; ++i) {
+                    if (listen_fds[i] >= 0 && FD_ISSET(listen_fds[i], &rfds)) {
+                        struct sockaddr_in peer;
+                        socklen_t plen = sizeof(peer);
+                        int cfd = ::accept(listen_fds[i], reinterpret_cast<struct sockaddr*>(&peer), &plen);
+                        if (cfd >= 0) {
+                            if (sock_fds[i] >= 0) ::close(sock_fds[i]);
+                            sock_fds[i] = cfd;
+                            if (bridge_first_ts == 0) bridge_first_ts = now;
+                            char ipbuf[32];
+                            ::inet_ntop(AF_INET, &peer.sin_addr, ipbuf, sizeof(ipbuf));
+                            std::printf("[CARLIFE] Bridge accepted %s(:%u) from %s\n",
+                                        ch_name(i), kCarlifeBridgePorts[i], ipbuf);
+                        }
+                    }
+                }
+            }
+
+            // Count accepted bridge channels
+            int bridge_cnt = 0;
+            for (int i = 0; i < CL_CH_COUNT; ++i) {
+                if (sock_fds[i] >= 0) bridge_cnt++;
+            }
+
+            // Start bridge session as soon as all 7 channels arrive (or CMD+VIDEO+TOUCH after 2s grace)
+            if (bridge_cnt == CL_CH_COUNT ||
+                (sock_fds[CL_CH_CMD] >= 0 && sock_fds[CL_CH_VIDEO] >= 0 &&
+                 bridge_first_ts > 0 && (now - bridge_first_ts) >= 2)) {
+                bridge_first_ts = 0;
+                run_active_session("Phone-App Reverse-Bridge");
+                last_direct_scan = std::time(nullptr);
+                continue;
+            }
+
+            // Abandon stale partial bridge attempt after 5s
+            if (bridge_cnt > 0 && bridge_first_ts > 0 && (now - bridge_first_ts) >= 5) {
+                std::printf("[CARLIFE] Incomplete bridge (%d/7 channels), resetting\n", bridge_cnt);
+                close_session_sockets();
+                bridge_first_ts = 0;
+            }
+
+            // Secondary mode: direct outbound probe against active BMW wfd0 DHCP leases every 3s
+            if (bridge_cnt == 0 && (now - last_direct_scan) >= 3) {
+                last_direct_scan = now;
+                std::vector<std::string> leases = collect_wfd_lease_ips();
+                for (size_t i = 0; i < leases.size() && running; ++i) {
+                    if (try_direct_connect(leases[i])) {
+                        run_active_session("Direct wfd0 Outbound");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
+CarlifeHuServer::CarlifeHuServer(const DaemonConfig& cfg, const CarlifeHuCallbacks& cbs)
+    : impl_(new Impl(cfg, cbs)) {}
+
+CarlifeHuServer::~CarlifeHuServer() {
+    delete impl_;
+}
+
+bool CarlifeHuServer::start() {
+    if (impl_->running) return true;
+    impl_->running = true;
+
+    // Pre-warm RSA-2048 keypair in background so 0x1006a replies in <1ms!
+    if (pthread_create(&impl_->rsa_thread, nullptr, &Impl::rsa_warmup_entry, impl_) == 0) {
+        impl_->rsa_thread_started = true;
+    }
+
+    if (pthread_create(&impl_->main_thread, nullptr, &Impl::main_loop_entry, impl_) != 0) {
+        impl_->running = false;
+        return false;
+    }
+    impl_->main_thread_started = true;
+    return true;
+}
+
+void CarlifeHuServer::stop() {
+    impl_->stop_all();
+}
+
+bool CarlifeHuServer::is_streaming() const {
+    return impl_->session_active && impl_->handshake_done;
+}
+
+bool CarlifeHuServer::send_hard_key(int android_keycode) {
+    if (!impl_->session_active || android_keycode < 0) return false;
+    std::vector<uint8_t> body;
+    pb_u32(body, 1, static_cast<uint64_t>(android_keycode));
+    bool ok = impl_->send_frame(CL_CH_TOUCH, kMsgHardKey, body.data(), body.size());
+    std::printf("[CARLIFE-INPUT] HardKey code=%d -> %s\n", android_keycode, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+bool CarlifeHuServer::send_touch(int action, int x, int y) {
+    if (!impl_->session_active) return false;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    uint32_t msg_id = (action == 0) ? kMsgTouchDown : ((action == 2) ? kMsgTouchUp : kMsgTouchMove);
+    std::vector<uint8_t> body;
+    pb_u32(body, 1, static_cast<uint64_t>(x));
+    pb_u32(body, 2, static_cast<uint64_t>(y));
+    return impl_->send_frame(CL_CH_TOUCH, msg_id, body.data(), body.size());
+}
+
+bool CarlifeHuServer::self_test_crypto(std::string* out_report) {
+#ifdef CARLINK_USE_MBEDTLS
+    DaemonConfig dummy;
+    std::memset(&dummy, 0, sizeof(dummy));
+    CarlifeHuCallbacks cbs;
+    Impl tester(dummy, cbs);
+    if (!tester.ensure_rsa_keypair()) {
+        if (out_report) *out_report = "RSA-2048 keygen failed";
+        return false;
+    }
+    // Roundtrip AES-128-ECB PKCS5 test
+    std::vector<uint8_t> key(16, 0x5A);
+    const uint8_t msg[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e};
+    std::vector<uint8_t> enc, dec;
+    bool ok = aes_ecb_pkcs5_encrypt(key, msg, sizeof(msg), enc) &&
+              aes_ecb_pkcs5_decrypt(key, enc.data(), enc.size(), dec) &&
+              dec.size() == sizeof(msg) && std::memcmp(dec.data(), msg, sizeof(msg)) == 0;
+    if (out_report) {
+        *out_report = ok
+            ? ("RSA-2048 X.509(b64=" + std::to_string(tester.rsa_pub_b64.size()) + ") + AES-128-ECB/PKCS5 OK")
+            : "AES-128-ECB roundtrip failed";
+    }
+    return ok;
+#else
+    if (out_report) *out_report = "Built without mbedTLS";
+    return false;
+#endif
+}
+
+} // namespace protocol
+} // namespace carlink

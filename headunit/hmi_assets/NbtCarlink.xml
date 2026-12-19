@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  BMW NBT EVO (ID5/ID6) RHMI Plugin Descriptor for OPPO Car+ (ICCOA CarLink)
+  Deploy Path: /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/NbtCarlink.xml
+  Coexistence:
+    - entryButtonFocusID="32753" (distinct from NBT-AAD's 32752)
+    - insertStateID="20" (native ID6 Media / ConnectedDrive entry list)
+    - insertAfterFocusID="2270" (appears alongside Apple CarPlay & Android Auto)
+    - Image IDs 56001/56002 (distinct from NBT-AAD's 55001/55002)
+-->
+<pluginApps>
+  <pluginApp applicationType="Custom" applicationWeight="201" entryButtonFocusID="32753" insertAfterFocusID="2270" insertStateID="20" text="OPPO Car+">
+    <comment/>
+    <entryButton action="5" id="1" model="3" imageModel="4" previewModel="13">
+      <properties/>
+    </entryButton>
+    <actions>
+      <hmiAction id="5" target="10"/>
+      <raAction id="21"/>
+      <raAction id="22"/>
+      <raAction id="23"/>
+      <hmiAction id="25" target="12"/>
+      <hmiAction id="80" target="14"/>
+      <raAction id="83"/>
+      <raAction id="87"/>
+      <raAction id="91"/>
+      <raAction id="411"/>
+      <raAction id="412"/>
+      <raAction id="413"/>
+    </actions>
+    <models>
+      <textIdModel id="3" textId="1"><synonyms/></textIdModel>
+      <imageIdModel id="4" imageId="56001"/>
+      <imageIdModel id="12" imageId="56002"/>
+      <raPreviewModel id="13" modelType="StatePreview" previewState="11"/>
+
+      <textIdModel id="31" textId="10"><synonyms/></textIdModel>
+      <textIdModel id="32" textId="11"><synonyms/></textIdModel>
+      <textIdModel id="33" textId="12"><synonyms/></textIdModel>
+      <textIdModel id="36" textId="16"><synonyms/></textIdModel>
+      <raListModel id="37" modelType="Richtext"/>
+
+      <raIntModel id="40" modelType="NativeStateID" value="1"/>
+      <raIntModel id="41" modelType="NativeStateID" value="20"/>
+
+      <textIdModel id="82" textId="23"><synonyms/></textIdModel>
+      <raBoolModel id="84"/>
+      <textIdModel id="85" textId="24"><synonyms/></textIdModel>
+      <raBoolModel id="88"/>
+      <textIdModel id="89" textId="25"><synonyms/></textIdModel>
+      <raBoolModel id="92"/>
+      <textIdModel id="93" textId="26"><synonyms/></textIdModel>
+
+      <textIdModel id="400" textId="29"><synonyms/></textIdModel>
+      <textIdModel id="404" textId="30"><synonyms/></textIdModel>
+      <textIdModel id="405" textId="31"><synonyms/></textIdModel>
+      <raDataModel id="430" modelType="Richtext"/>
+    </models>
+    <events>
+      <focusEvent id="50" targetModel="40"/>
+      <focusEvent id="51" targetModel="41"/>
+      <!-- Enter inert fullscreen projection state (same exclusivity pattern as ST_CarPlay / NBT-AAD) -->
+      <focusEvent id="52" target="13"/>
+      <focusEvent id="53" target="10"/>
+    </events>
+    <hmiStates>
+      <!-- State 10: Main CarLink menu -->
+      <hmiState id="10" text="OPPO Car+" textModel="3">
+        <components>
+          <button action="21" id="61" model="31" text="Start OPPO Car+"/>
+          <button action="22" id="62" model="32" text="Force Stop"/>
+          <button action="23" id="63" model="33" text="Restart"/>
+          <separator id="66"/>
+          <button action="80" id="81" model="82" text="Settings"/>
+          <button action="25" id="65" model="36" text="About"/>
+        </components>
+      </hmiState>
+
+      <!-- State 11: Home menu preview card -->
+      <hmiState id="11" text="OPPO Car+" textModel="3">
+        <components>
+          <image id="70" model="12">
+            <properties>
+              <property id="3" value="true"/>
+              <property id="9" value="549"/>
+              <property id="10" value="484"/>
+              <property id="20" value="0"/>
+              <property id="21" value="0"/>
+            </properties>
+          </image>
+        </components>
+      </hmiState>
+
+      <!-- State 12: About / Status info -->
+      <hmiState id="12" parentId="10" text="About" textModel="36">
+        <properties>
+          <property id="24" value="3"/>
+        </properties>
+        <components>
+          <list id="75" model="37">
+            <properties>
+              <property id="2" value="false"/>
+            </properties>
+          </list>
+        </components>
+      </hmiState>
+
+      <!-- State 13: Inert projection screen-exclusivity state.
+           While OPPO Car+ is active on screen, ID6 sits on this non-selectable state so
+           iDrive rotary turns/pushes/tilts never click underlying native menus. -->
+      <hmiState id="13" parentId="10" text="OPPO Car+" textModel="3">
+        <components>
+          <image id="71" model="12">
+            <properties>
+              <property id="2" value="false"/>
+              <property id="3" value="true"/>
+              <property id="9" value="549"/>
+              <property id="10" value="484"/>
+              <property id="20" value="0"/>
+              <property id="21" value="0"/>
+            </properties>
+          </image>
+        </components>
+      </hmiState>
+
+      <!-- State 14: Settings -->
+      <hmiState id="14" parentId="10" text="Settings" textModel="82">
+        <properties>
+          <property id="24" value="3"/>
+        </properties>
+        <components>
+          <label id="431" model="430"/>
+          <checkbox action="83" id="86" model="84" textModel="85" text="Auto Start"/>
+          <checkbox action="87" id="90" model="88" textModel="89" text="Virtual Cursor Mode"/>
+          <checkbox action="91" id="94" model="92" textModel="93" text="Use Wi-Fi Direct (wfd0)"/>
+          <separator id="410"/>
+          <button action="411" id="401" model="400" text="Install PF Rules"/>
+          <button action="412" id="402" model="404" text="Check PF Rules"/>
+          <button action="413" id="403" model="405" text="Uninstall PF Rules"/>
+        </components>
+      </hmiState>
+    </hmiStates>
+  </pluginApp>
+</pluginApps>

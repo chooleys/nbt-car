@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  BMW NBT EVO (ID5/ID6) HmiMain3D Plugin Manifest for NbtCarlink
+  Deploy Path: /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/NbtCarlink.manifest
+  Coexistence: Uses Etch connector ID 211 (isolated from NBT-AAD's ID 210).
+-->
+<plugin>
+	<name>NbtCarlink</name>
+	<type>App</type>
+	<file>{pluginDir}/NbtCarlink</file>
+	<config>
+		<autoStart>yes</autoStart>
+		<dependencies>
+			<pluginAppConnector>
+				<type>Etch</type>
+				<id>211</id>
+				<asyncCallbacks>yes</asyncCallbacks>
+			</pluginAppConnector>
+		</dependencies>
+		<parameters>
+			<DescFile>{pluginDir}/NbtCarlink.xml</DescFile>
+			<TextDBFile>{pluginDir}/NbtCarlink_ALL_Texts.zip</TextDBFile>
+			<ImageDBFile>{pluginDir}/NbtCarlink_ALL_Images.zip</ImageDBFile>
+		</parameters>
+	</config>
+</plugin>

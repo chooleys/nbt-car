@@ -1,0 +1,52 @@
+{
+  "expo": {
+    "name": "宝马 CarLink 部署助手",
+    "slug": "car",
+    "owner": "chooley",
+    "version": "0.8.0",
+    "icon": "./assets/icon.png",
+    "orientation": "portrait",
+    "scheme": "nbtcarlink",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.nbtcarlink.installer",
+      "predictiveBackGestureEnabled": false,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0A101F"
+      },
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
+        "android.permission.WAKE_LOCK"
+      ],
+      "blockedPermissions": [
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true,
+            "extraProguardRules": "-keep class com.jcraft.jsch.** { *; }\n-dontwarn com.jcraft.jsch.**\n-keep class org.bouncycastle.crypto.** { *; }\n-dontwarn org.bouncycastle.**\n-keep class com.nbtcarlink.enetssh.** { *; }"
+          }
+        }
+      ]
+    ],
+    "extra": {
+      "defaultHeadUnit": {
+        "host": "169.254.199.99",
+        "fallbackHost": "160.48.199.99",
+        "port": 22,
+        "username": "root"
+      },
+      "eas": {
+        "projectId": "cf8e824b-33d0-4bde-bc5e-7cbc5b149fdf"
+      }
+    }
+  }
+}
