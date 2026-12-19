@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 0.9.0-id6-universal (QNX 6.5.0 armv7 | CarLife+7Ch+mdevpush-IVA-HD+Layer1283+PluginApp)\n");
+            std::printf("nbt-carlinkd 0.9.1-id6-universal (QNX 6.5.0 armv7 | CarLife+7Ch+mdevpush-IVA-HD+Layer1283+InteractiveID6)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-mmr") == 0) {
             std::string report;
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v0.9.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v0.9.1-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_ble_preview(cfg);
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -132,13 +132,16 @@ function InstallerScreen() {
   const [configText, setConfigText] = useState(DEFAULT_CARLINK_INI);
   const [wirelessHuIp, setWirelessHuIp] = useState('');
   const [bridgeStatus, setBridgeStatus] = useState<CarLifeBridgeStatus | null>(null);
+  const [bmwWifiSsid, setBmwWifiSsid] = useState('');
+  const [bmwWifiPass, setBmwWifiPass] = useState('');
+  const lastBridgeDetailRef = useRef('');
   const [fetchingReleases, setFetchingReleases] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState('');
   const [releases, setReleases] = useState<GitHubReleaseItem[]>([]);
   const [localPackages, setLocalPackages] = useState<LocalCachedPackage[]>([]);
   const [selectedLocalPkgPath, setSelectedLocalPkgPath] = useState('');
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v0.9.0）：升级真实宝马 IVA-HD 硬解引擎（mdevpush + /dev/name/local/mdev + 图层1283）、支持一键读取宝马 5GHz 热点密码与 Wi-Fi/ENET 桥接！`,
+    `[${localTimeStr()}] 已就绪（v0.9.1）：ID6 菜单设置项全交互 + 自动拉起守护进程 + 真实宝马 IVA-HD 硬解 + 一键读取宝马 5GHz 热点密码！`,
   ]);
 
   const appendLog = (line: string) => {
@@ -210,16 +213,63 @@ function InstallerScreen() {
       .catch(() => {});
   }, []);
 
-  // 当无线投屏桥接处于运行中时，每 1.5 秒刷新一次通道与视频流量状态
+  // 当无线投屏桥接处于运行中时，每 1.5 秒刷新一次通道与视频流量状态，并将状态变化同步写入运行日志
   useEffect(() => {
     if (!bridgeStatus?.running) return;
     const timer = setInterval(() => {
       getCarLifeBridgeStatus()
-        .then((st) => setBridgeStatus(st))
+        .then((st) => {
+          setBridgeStatus(st);
+          if (st.detail && st.detail !== lastBridgeDetailRef.current) {
+            lastBridgeDetailRef.current = st.detail;
+            appendLog(`[无线桥接] ${st.detail}`);
+          }
+        })
         .catch(() => {});
     }, 1500);
     return () => clearInterval(timer);
   }, [bridgeStatus?.running]);
+
+  const handleReadBmwWifiAp = async () => {
+    setLoading(true);
+    try {
+      const cmd = `
+        for f in /var/opt/conn/carplay/iap2.cfg /fs/sda1/opt/conn/carplay/iap2.cfg /var/opt/conn/carplay/iap2_Wifi.cfg; do
+          if [ -f "$f" ]; then cat "$f" 2>&1; break; fi
+        done
+      `;
+      const res = await execOverEnet(sshCfg(), cmd);
+      const lines = (res.stdout || '').split('\n');
+      let ssid = '';
+      let pass = '';
+      let inWifi = false;
+      for (const raw of lines) {
+        const l = raw.trim();
+        if (l.startsWith('[')) {
+          inWifi = /^\[wifi\]$/i.test(l);
+          continue;
+        }
+        if (!inWifi) continue;
+        const idx = l.indexOf('=');
+        if (idx < 0) continue;
+        const k = l.slice(0, idx).trim();
+        const v = l.slice(idx + 1).trim();
+        if (k === 'SSID') ssid = v;
+        if (k === 'Passphrase') pass = v;
+      }
+      if (ssid) {
+        setBmwWifiSsid(ssid);
+        setBmwWifiPass(pass);
+        appendLog(`已读取宝马 5GHz 热点：名称=${ssid} | 密码=${pass || '(无)'}（手机 Wi-Fi 连上此热点即可无线投屏）`);
+      } else {
+        appendLog('未在车机 iap2.cfg 中找到 [WiFi] 热点配置，请先确保车机已开启 CarPlay/Wi-Fi 热点。');
+      }
+    } catch (err: unknown) {
+      appendLog(`读取宝马热点失败（请先连接车机 SSH）：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleStartWirelessCarPlus = async (killFirst = false) => {
     try {
@@ -984,6 +1034,40 @@ function InstallerScreen() {
               placeholderTextColor="#64748b"
             />
           </View>
+
+          <View style={[styles.row, { marginTop: 8, gap: 8 }]}>
+            <TouchableOpacity
+              style={[styles.subBtn, { flex: 1 }]}
+              onPress={handleReadBmwWifiAp}
+              disabled={loading}
+            >
+              <Text style={styles.subBtnText}>读取宝马热点密码</Text>
+            </TouchableOpacity>
+            {bmwWifiPass ? (
+              <TouchableOpacity
+                style={[styles.keyBtn, { flex: 1 }]}
+                onPress={async () => {
+                  await copyToClipboard(bmwWifiPass);
+                  appendLog(`已复制宝马热点密码（${bmwWifiSsid}），请去手机 Wi-Fi 连接。`);
+                  await openNetworkSettings();
+                }}
+              >
+                <Text style={styles.keyBtnText}>复制密码并连 Wi-Fi</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={[styles.subBtn, { flex: 1 }]}
+                onPress={() => openNetworkSettings()}
+              >
+                <Text style={styles.subBtnText}>去连车机 Wi-Fi</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          {bmwWifiSsid ? (
+            <Text selectable style={[styles.meta, { color: '#7dd3fc', marginTop: 6 }]}>
+              宝马热点：{bmwWifiSsid} | 密码：{bmwWifiPass || '(无)'}
+            </Text>
+          ) : null}
 
           <View style={[styles.row, { marginTop: 10, gap: 8 }]}>
             <TouchableOpacity
