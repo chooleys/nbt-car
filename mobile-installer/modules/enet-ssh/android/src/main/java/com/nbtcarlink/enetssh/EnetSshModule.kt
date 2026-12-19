@@ -158,37 +158,24 @@ class EnetSshModule : Module() {
       return@AsyncFunction CarLifeBridge.launchVendorCarApp(ctx, killFirst)
     }
 
-    AsyncFunction("getGitHubRepoSettings") {
-      val ctx = requireContext()
-      return@AsyncFunction GitHubPackageManager.getRepoSettings(ctx)
-    }
-
-    AsyncFunction("saveGitHubRepoSettings") { repoSlug: String, token: String ->
-      val ctx = requireContext()
-      return@AsyncFunction GitHubPackageManager.saveRepoSettings(ctx, repoSlug, token)
-    }
-
-    AsyncFunction("fetchGitHubReleases") { repoSlug: String, token: String ->
+    AsyncFunction("fetchGitHubReleases") {
       try {
         val ctx = requireContext()
-        return@AsyncFunction GitHubPackageManager.fetchReleases(ctx, repoSlug, token)
+        return@AsyncFunction GitHubPackageManager.fetchReleases(ctx)
       } catch (e: Exception) {
         throw CodedException("ERR_GITHUB_RELEASES", e.message ?: e.toString(), e)
       }
     }
 
     AsyncFunction("downloadGitHubReleaseAsset") {
-      repoSlug: String,
       tagName: String,
       releaseName: String,
       assetName: String,
-      apiUrl: String,
-      browserDownloadUrl: String,
-      token: String ->
+      browserDownloadUrl: String ->
       try {
         val ctx = requireContext()
         return@AsyncFunction GitHubPackageManager.downloadReleaseAsset(
-          ctx, repoSlug, tagName, releaseName, assetName, apiUrl, browserDownloadUrl, token
+          ctx, tagName, releaseName, assetName, browserDownloadUrl
         )
       } catch (e: Exception) {
         throw CodedException("ERR_GITHUB_DOWNLOAD", e.message ?: e.toString(), e)

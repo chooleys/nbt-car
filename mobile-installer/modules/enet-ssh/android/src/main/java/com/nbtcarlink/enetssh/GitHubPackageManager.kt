@@ -10,17 +10,15 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * Private & Public GitHub Releases Manager + Persistent Offline Package Cache.
+ * Public GitHub Releases Manager + Persistent Offline Package Cache for chooleys/nbt-car.
  *
- * - Stores user's private repo slug ("owner/repo") & Fine-grained PAT in Android app-private storage.
- * - Handles GitHub Private Release Asset downloads cleanly (API asset URL + Bearer token on hop 1,
- *   then strips Authorization on 302 redirect to GitHub/S3 presigned object URL).
+ * - Zero configuration required: directly queries https://api.github.com/repos/chooleys/nbt-car/releases
  * - Persists downloaded .tar.gz/.tgz head-unit bundles in filesDir/packages/ so users can
- *   pre-download at home over Wi-Fi/5G and flash offline in the car without internet!
+ *   pre-download at home over Wi-Fi/5G and flash offline in the car without internet.
  */
 object GitHubPackageManager {
 
-  private const val CONFIG_FILE = "github_repo_config.json"
+  const val REPO_SLUG = "chooleys/nbt-car"
   private const val PACKAGES_DIR = "packages"
   private const val USER_AGENT = "NBT-CarLink-Installer/0.8"
 
@@ -32,43 +30,6 @@ object GitHubPackageManager {
 
   private fun sanitizeTokenForFile(s: String): String {
     return s.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80).ifEmpty { "pkg" }
-  }
-
-  fun normalizeRepoSlug(raw: String): String {
-    var s = raw.trim()
-    s = s.removePrefix("https://github.com/")
-      .removePrefix("http://github.com/")
-      .removePrefix("github.com/")
-      .removeSuffix(".git")
-      .trim('/')
-    return s
-  }
-
-  fun getRepoSettings(ctx: Context): Map<String, Any?> {
-    val f = File(ctx.filesDir, CONFIG_FILE)
-    if (!f.isFile) {
-      return mapOf("repoSlug" to "", "token" to "", "hasToken" to false)
-    }
-    return try {
-      val obj = JSONObject(f.readText(Charsets.UTF_8))
-      val repo = obj.optString("repoSlug", "")
-      val tok = obj.optString("token", "")
-      mapOf("repoSlug" to repo, "token" to tok, "hasToken" to tok.isNotBlank())
-    } catch (_: Throwable) {
-      mapOf("repoSlug" to "", "token" to "", "hasToken" to false)
-    }
-  }
-
-  fun saveRepoSettings(ctx: Context, repoSlug: String, token: String): Map<String, Any?> {
-    val cleanSlug = normalizeRepoSlug(repoSlug)
-    val cleanToken = token.trim()
-    val obj = JSONObject().apply {
-      put("repoSlug", cleanSlug)
-      put("token", cleanToken)
-    }
-    val f = File(ctx.filesDir, CONFIG_FILE)
-    f.writeText(obj.toString(), Charsets.UTF_8)
-    return mapOf("saved" to true, "repoSlug" to cleanSlug, "hasToken" to cleanToken.isNotBlank())
   }
 
   private fun targetPackageFile(ctx: Context, tagName: String, assetName: String): File {
@@ -100,7 +61,6 @@ object GitHubPackageManager {
         "assetName" to meta.optString("assetName", file.name),
         "tagName" to meta.optString("tagName", "本地包"),
         "releaseName" to meta.optString("releaseName", ""),
-        "repoSlug" to meta.optString("repoSlug", ""),
         "size" to file.length(),
         "sha256" to meta.optString("sha256", ""),
         "downloadedAt" to meta.optLong("downloadedAt", file.lastModified())
@@ -119,13 +79,8 @@ object GitHubPackageManager {
     return target.delete()
   }
 
-  fun fetchReleases(ctx: Context, repoSlugRaw: String, tokenRaw: String): List<Map<String, Any?>> {
-    val slug = normalizeRepoSlug(repoSlugRaw)
-    if (!slug.contains("/") || slug.split("/").size != 2) {
-      throw IllegalArgumentException("仓库格式错误，请填写「用户名/仓库名」，例如：chooleys/nbt-carlink")
-    }
-    val token = tokenRaw.trim()
-    val url = URL("https://api.github.com/repos/$slug/releases?per_page=20")
+  fun fetchReleases(ctx: Context): List<Map<String, Any?>> {
+    val url = URL("https://api.github.com/repos/$REPO_SLUG/releases?per_page=20")
     val conn = (url.openConnection() as HttpURLConnection).apply {
       requestMethod = "GET"
       connectTimeout = 15000
@@ -133,21 +88,12 @@ object GitHubPackageManager {
       setRequestProperty("Accept", "application/vnd.github+json")
       setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
       setRequestProperty("User-Agent", USER_AGENT)
-      if (token.isNotEmpty()) {
-        setRequestProperty("Authorization", "Bearer $token")
-      }
     }
 
     try {
       val code = conn.responseCode
-      if (code == 401) {
-        throw IllegalStateException("GitHub 访问令牌无效或已过期（HTTP 401），请核对令牌。")
-      }
       if (code == 403) {
-        throw IllegalStateException("GitHub 访问被拒绝（HTTP 403）：请确认令牌已授予仓库 Contents 只读权限，或稍后重试。")
-      }
-      if (code == 404) {
-        throw IllegalStateException("未找到仓库「$slug」（HTTP 404）：若是私有仓库，必须填入 GitHub 私有访问令牌（PAT）。")
+        throw IllegalStateException("GitHub API 暂时限流（HTTP 403），请稍后再试。")
       }
       if (code !in 200..299) {
         val errText = try {
@@ -155,7 +101,7 @@ object GitHubPackageManager {
         } catch (_: Throwable) {
           ""
         }
-        throw IllegalStateException("拉取 GitHub Releases 失败（HTTP $code）：${errText.take(180)}")
+        throw IllegalStateException("拉取在线版本列表失败（HTTP $code）：${errText.take(160)}")
       }
 
       val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -184,7 +130,6 @@ object GitHubPackageManager {
               "id" to a.optLong("id", 0L),
               "name" to name,
               "size" to a.optLong("size", 0L),
-              "apiUrl" to a.optString("url", ""),
               "browserDownloadUrl" to a.optString("browser_download_url", ""),
               "isDownloaded" to isDownloaded,
               "localPath" to if (isDownloaded) localFile.absolutePath else ""
@@ -213,24 +158,16 @@ object GitHubPackageManager {
 
   fun downloadReleaseAsset(
     ctx: Context,
-    repoSlugRaw: String,
     tagName: String,
     releaseName: String,
     assetName: String,
-    apiUrl: String,
-    browserDownloadUrl: String,
-    tokenRaw: String
+    browserDownloadUrl: String
   ): Map<String, Any?> {
-    val slug = normalizeRepoSlug(repoSlugRaw)
-    val token = tokenRaw.trim()
-    val useApiEndpoint = token.isNotEmpty() && apiUrl.isNotBlank()
-    val startUrl = if (useApiEndpoint) apiUrl else browserDownloadUrl.ifBlank { apiUrl }
-    if (startUrl.isBlank()) {
+    if (browserDownloadUrl.isBlank()) {
       throw IllegalArgumentException("下载地址为空")
     }
 
-    var currentUrl = startUrl
-    var sendAuth = token.isNotEmpty()
+    var currentUrl = browserDownloadUrl
     var conn: HttpURLConnection? = null
     var hop = 0
 
@@ -244,12 +181,6 @@ object GitHubPackageManager {
           readTimeout = 60000
           instanceFollowRedirects = false
           setRequestProperty("User-Agent", USER_AGENT)
-          if (useApiEndpoint && hop == 1) {
-            setRequestProperty("Accept", "application/octet-stream")
-          }
-          if (sendAuth && token.isNotEmpty()) {
-            setRequestProperty("Authorization", "Bearer $token")
-          }
         }
         conn = c
         val code = c.responseCode
@@ -257,14 +188,7 @@ object GitHubPackageManager {
           val loc = c.getHeaderField("Location")
             ?: throw IllegalStateException("下载重定向缺少 Location 头（HTTP $code）")
           currentUrl = URL(URL(currentUrl), loc).toString()
-          // Crucial for GitHub private repos: strip Bearer token once redirected to S3/objects CDN!
-          if (!currentUrl.startsWith("https://api.github.com/")) {
-            sendAuth = false
-          }
           continue
-        }
-        if (code == 401 || code == 403 || code == 404) {
-          throw IllegalStateException("下载私有车机包失败（HTTP $code），请检查 GitHub 令牌是否具备 Contents 只读权限。")
         }
         if (code !in 200..299) {
           throw IllegalStateException("下载车机包失败（HTTP $code）")
@@ -276,7 +200,7 @@ object GitHubPackageManager {
 
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
-        var firstTwo = ByteArray(2)
+        val firstTwo = ByteArray(2)
         var firstRead = 0
 
         c.inputStream.use { input ->
@@ -299,7 +223,7 @@ object GitHubPackageManager {
 
         if (total < 128 || firstTwo[0] != 0x1f.toByte() || firstTwo[1] != 0x8b.toByte()) {
           tmpFile.delete()
-          throw IllegalStateException("下载内容不是有效的 .tar.gz 压缩包（可能权限不足或文件损坏，大小 ${total}B）")
+          throw IllegalStateException("下载内容不是有效的 .tar.gz 压缩包（大小 ${total}B）")
         }
 
         if (finalFile.exists()) finalFile.delete()
@@ -314,7 +238,6 @@ object GitHubPackageManager {
           put("tagName", tagName)
           put("releaseName", releaseName)
           put("assetName", assetName)
-          put("repoSlug", slug)
           put("size", total)
           put("sha256", shaHex)
           put("downloadedAt", nowMs)
@@ -327,6 +250,7 @@ object GitHubPackageManager {
           "fileName" to finalFile.name,
           "assetName" to assetName,
           "tagName" to tagName,
+          "releaseName" to releaseName,
           "size" to total,
           "sha256" to shaHex,
           "downloadedAt" to nowMs
