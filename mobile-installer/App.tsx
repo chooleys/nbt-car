@@ -134,7 +134,7 @@ function InstallerScreen() {
   const [configText, setConfigText] = useState(DEFAULT_CARLINK_INI);
   const [wirelessHuIp, setWirelessHuIp] = useState('');
   const [bridgeStatus, setBridgeStatus] = useState<CarLifeBridgeStatus | null>(null);
-  const [repoSlug, setRepoSlug] = useState('');
+  const [repoSlug, setRepoSlug] = useState('chooleys/nbt-car');
   const [repoToken, setRepoToken] = useState('');
   const [showRepoToken, setShowRepoToken] = useState(false);
   const [fetchingReleases, setFetchingReleases] = useState(false);
@@ -1208,7 +1208,7 @@ function InstallerScreen() {
             onChangeText={setRepoSlug}
             autoCapitalize="none"
             autoCorrect={false}
-            placeholder="例如：chooleys/nbt-carlink"
+            placeholder="例如：chooleys/nbt-car"
             placeholderTextColor="#64748b"
           />
 
