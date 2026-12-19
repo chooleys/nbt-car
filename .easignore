@@ -1,0 +1,12 @@
+headunit/
+scripts/
+*.apk
+*.aab
+node_modules/
+mobile-installer/node_modules/
+mobile-installer/.expo/
+mobile-installer/dist/
+mobile-installer/android/
+mobile-installer/ios/
+*.log
+.DS_Store

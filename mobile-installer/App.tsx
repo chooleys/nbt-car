@@ -138,7 +138,7 @@ function InstallerScreen() {
   const [localPackages, setLocalPackages] = useState<LocalCachedPackage[]>([]);
   const [selectedLocalPkgPath, setSelectedLocalPkgPath] = useState('');
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v0.8.0）：支持在线选择车机包与提前离线下载（chooleys/nbt-car）、零硬件纯无线 OPPO Car+（CarLife+ 7通道）、原车硬解（图层1283）与 ID6 菜单插件！`,
+    `[${localTimeStr()}] 已就绪（v0.9.0）：升级真实宝马 IVA-HD 硬解引擎（mdevpush + /dev/name/local/mdev + 图层1283）、支持一键读取宝马 5GHz 热点密码与 Wi-Fi/ENET 桥接！`,
   ]);
 
   const appendLog = (line: string) => {
@@ -589,6 +589,8 @@ function InstallerScreen() {
       echo "DAEMON_VER=$VER"
       MMR=$(/opt/carlink/nbt-carlinkd --probe-mmr 2>&1 || true)
       echo "MMR_CHECK=$MMR"
+      MDEV=$(/opt/carlink/nbt-carlinkd --test-mdev 2>&1 || true)
+      echo "MDEV_CHECK=$MDEV"
       USB=$(/opt/carlink/nbt-carlinkd --probe-usb 2>&1 || true)
       echo "USB_CHECK=$USB"
       /opt/carlink/nbt-carlinkd --config /var/opt/carlink/carlink.ini >/var/opt/carlink/carlink.log 2>&1 </dev/null &
@@ -605,6 +607,7 @@ function InstallerScreen() {
       const lines = res.stdout.split('\n');
       const verLine = lines.find((l) => l.startsWith('DAEMON_VER=')) || '';
       const mmrLine = lines.find((l) => l.startsWith('MMR_CHECK=')) || '';
+      const mdevLine = lines.find((l) => l.startsWith('MDEV_CHECK=')) || '';
       const usbLine = lines.find((l) => l.startsWith('USB_CHECK=')) || '';
       const procLine = lines.find((l) => l.startsWith('DAEMON_PROC=')) || '';
       const logIdx = lines.indexOf('=== DAEMON_LOG ===');
@@ -618,7 +621,8 @@ function InstallerScreen() {
           : '';
       appendLog('安装 / 更新成功！旧文件已隔离备份。');
       if (verLine) appendLog(`车机实测运行验证：${verLine.replace('DAEMON_VER=', '')}`);
-      if (mmrLine) appendLog(`原车硬解通道检测：${mmrLine.replace('MMR_CHECK=', '')}`);
+      if (mmrLine) appendLog(`原车硬解库检测：${mmrLine.replace('MMR_CHECK=', '')}`);
+      if (mdevLine) appendLog(`IVA-HD mdev 通道实测：${mdevLine.replace('MDEV_CHECK=', '')}`);
       if (usbLine) appendLog(`扶手箱 USB 通道检测：${usbLine.replace('USB_CHECK=', '')}`);
       if (procLine) {
         appendLog(`守护进程状态：${procLine.replace('DAEMON_PROC=', '') || '未检测到常驻进程'}`);
@@ -845,11 +849,15 @@ function InstallerScreen() {
         ifconfig -l 2>&1 || true
         echo "=== MMR_LIBS ==="
         /opt/carlink/nbt-carlinkd --probe-mmr 2>&1 || true
+        /opt/carlink/nbt-carlinkd --test-mdev 2>&1 || true
         /opt/carlink/nbt-carlinkd --probe-usb 2>&1 || true
         /opt/carlink/nbt-carlinkd --test-carlife 2>&1 || true
-        ls /opt/conn/lib/carplay /opt/hmi/ID5/lib 2>&1 || true
+        echo "=== BMW_WIFI_AP ==="
+        for f in /var/opt/conn/carplay/iap2.cfg /fs/sda1/opt/conn/carplay/iap2.cfg /var/opt/conn/carplay/iap2_Wifi.cfg; do
+          if [ -f "$f" ]; then echo "FILE=$f"; cat "$f" 2>&1; break; fi
+        done
         echo "=== WIFI_HOTSPOT ==="
-        ls /var/opt/conn 2>&1 || true
+        pidin -F '%a %A' 2>&1 | grep nbt-carlinkd || true
         cat /var/opt/conn/dhcpd.wfd0.leases 2>&1 | tail -n 15 || true
         echo "=== HMI_LOG ==="
         cat /dev/shmem/nbt-carlink-hmi.log 2>&1 || echo "(HMI 插件尚未重启加载)"
@@ -875,7 +883,10 @@ function InstallerScreen() {
       }
       const wifiIf = (sections['WIFI_IF'] || []).filter((l) => l.trim());
       const mmrLibs = (sections['MMR_LIBS'] || []).filter((l) =>
-        /MMR_PROBE|USB_PROBE|CARLIFE_CRYPTO|mmr|strm|AppFramework|CoreFramework|screen/i.test(l)
+        /MMR_PROBE|MDEV_PROBE|USB_PROBE|CARLIFE_CRYPTO|mmr|strm/i.test(l)
+      );
+      const bmwWifiAp = (sections['BMW_WIFI_AP'] || []).filter((l) =>
+        /FILE=|\[WiFi\]|SSID|Passphrase|BSSID|Channel/i.test(l)
       );
       const wifiHotspot = (sections['WIFI_HOTSPOT'] || []).filter((l) => l.trim()).slice(0, 15);
       const hmiLog = (sections['HMI_LOG'] || []).filter((l) => l.trim()).slice(-15);
@@ -884,8 +895,9 @@ function InstallerScreen() {
 
       const summary = [
         `[无线网卡 uap0 / wfd0]\n${wifiIf.join('\n') || '(无)'}`,
-        `[热点与租约 /var/opt/conn]\n${wifiHotspot.join('\n') || '(无)'}`,
-        `[原车硬解 / USB / CarLife+ 加密自检]\n${mmrLibs.slice(0, 25).join('\n') || '(无)'}`,
+        `[宝马车机 5GHz 热点信息（手机 Wi-Fi 连这里）]\n${bmwWifiAp.join('\n') || '(未找到 iap2.cfg)'}`,
+        `[守护进程与热点租约]\n${wifiHotspot.join('\n') || '(无)'}`,
+        `[原车 IVA-HD 硬解 / USB / CarLife+ 加密自检]\n${mmrLibs.slice(0, 25).join('\n') || '(无)'}`,
         `[ID6 中控菜单插件日志]\n${hmiLog.join('\n') || '(无)'}`,
         `[防火墙状态]\n${pfLines.join('\n') || '(无)'}`,
         `[CarLink 实时日志]\n${logLines.join('\n') || '(无)'}`,
