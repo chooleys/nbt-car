@@ -18,6 +18,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # ==============================================================================
 add_executable(nbt-carlinkd
     src/daemon/main.cpp
+    src/daemon/bmw_input.cpp
     src/daemon/config.cpp
     src/daemon/id6_env.cpp
     src/daemon/ipc_server.cpp

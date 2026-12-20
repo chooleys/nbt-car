@@ -47,6 +47,7 @@ enum CarlifeChIndex {
 
 struct CarlifeHuCallbacks {
     std::function<void(SessionState, const std::string&)> on_state_changed;
+    std::function<void(uint32_t, uint32_t)>               on_video_size_changed;
     std::function<void(const media::AccessUnit&)>         on_video_frame;
     std::function<void(const uint8_t*, size_t, int)>      on_audio_pcm; // ch: MEDIA/TTS
 };
@@ -63,7 +64,8 @@ struct CarlifeHuCallbacks {
  *    -> pre-warmed RSA-2048 0x1806b -> RSA PKCS#1 v1.5 decrypt AES key 0x1006c -> 0x1806d
  *    -> AES/ECB/PKCS5 0x18007 BMW CID size -> 0x18009 VIDEO_ACK).
  *  - Decrypts H.264 Annex-B video chunks (0x20001) and feeds directly into MmrVideoSink (IVA-HD).
- *  - Sends BMW iDrive rotary/button hard keys (0x68008) & ID6 touch (0x68002/3/4) on TOUCH channel.
+ *  - AES/ECB/PKCS5-encrypts BMW iDrive rotary/button hard keys (0x68008) & ID6 multi-touch (0x68001)
+ *    on TOUCH channel with exact panel-to-stream coordinate mapping.
  */
 class CarlifeHuServer {
 public:
@@ -75,9 +77,14 @@ public:
 
     bool is_streaming() const;
 
-    // Input forwarding from BMW ID6 HMI / iDrive ZBE / MFL
+    // Update real H.264 stream dimensions (from 0x10008 or H.264 SPS) for exact touch coordinate scaling
+    void set_stream_size(uint32_t w, uint32_t h);
+
+    // Input forwarding from BMW ID6 HMI / UDP 30567 Touch / MOST iDrive ZBE & MFL
     bool send_hard_key(int android_keycode);
-    bool send_touch(int action, int x, int y); // action: 0=DOWN, 1=MOVE, 2=UP
+    bool send_touch(int action, int panel_x, int panel_y); // action: 0=DOWN, 1=MOVE, 2=UP
+    // Composite multi-touch 0x68001 (MotionEvent action: 0=DOWN, 1=UP, 2=MOVE, 5|(idx<<8)=PTR_DOWN, 6|(idx<<8)=PTR_UP)
+    bool send_touch_action(int motion_action, int panel_x0, int panel_y0, int panel_x1 = -1, int panel_y1 = -1);
 
     // Standalone self-test for RSA-2048 + AES-ECB crypto readiness
     static bool self_test_crypto(std::string* out_report);

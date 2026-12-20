@@ -39,6 +39,7 @@ extern char** environ;
 namespace {
 
 static const char* const kHmiLogFile     = "/dev/shmem/nbt-carlink-hmi.log";
+static const char* const kOverlayFile    = "/dev/shmem/nbt-carlink-overlay";
 static const char* const kDisableFlag    = "/opt/carlink/app.disable";
 static const char* const kBootGuardFile  = "/var/opt/carlink/hmi_boot_guard";
 static const char* const kAutoStartFlag  = "/var/opt/carlink/auto_start.off";
@@ -62,10 +63,13 @@ static const unsigned kActPfCheck     = 412;
 static const unsigned kActPfUninstall = 413;
 static const unsigned kModelStatus    = 430;
 
+static const unsigned kEventGoHome    = 50;
 static const unsigned kEventShowProj  = 52;
+static const unsigned kStateMenu      = 10;
 static const unsigned kStateProj      = 13;
 static const unsigned kStateSettings  = 14;
 static const unsigned kHandlerFocus   = 1;
+static const unsigned kHandlerVisible = 11;
 
 struct BmwBasicString {
     char* m_data;
@@ -86,9 +90,14 @@ typedef void (*fn_plugin_on_fin_t)(void* self);
 typedef void (*fn_add_handler1_t)(void* self, unsigned action_id, const BmwActionDelegate* dlg);
 typedef void (*fn_add_handler2_t)(void* self, unsigned state_id, unsigned type, const BmwActionDelegate* dlg);
 typedef void (*fn_trigger_event_t)(void* self, unsigned event_id);
+typedef void (*fn_plugin_post_t)(void* self, void* runnable, unsigned delay_ms);
 typedef void (*fn_update_bool_t)(void* self, unsigned model_id, bool value);
 typedef void (*fn_update_str_t)(void* self, unsigned model_id, const BmwBasicString* text);
 typedef void (*fn_parcel_read_bool_t)(const void* parcel, bool* out_val);
+
+struct BmwRunnable {
+    void** vptr;
+};
 
 struct BmwApi {
     fn_bstr_ctor_t        bstr_ctor;
@@ -99,16 +108,26 @@ struct BmwApi {
     fn_add_handler1_t     add_handler1;
     fn_add_handler2_t     add_handler2;
     fn_trigger_event_t    trigger_event;
+    fn_plugin_post_t      plugin_post;
     fn_update_bool_t      update_bool;
     fn_update_str_t       update_str;
     fn_parcel_read_bool_t parcel_read_bool;
+    void**                runnable_vtbl;
 };
 
-BmwApi g_api = {};
-void*  g_app = nullptr;
-void*  g_vtbl[48] = {};
-int    g_ipc_fd = -1;
-bool   g_autostart_scheduled = false;
+BmwApi      g_api = {};
+void*       g_app = nullptr;
+void*       g_vtbl[48] = {};
+void*       g_run_vtbl[5] = {};
+BmwRunnable g_poll_runnable = {nullptr};
+int         g_ipc_fd = -1;
+bool        g_autostart_scheduled = false;
+bool        g_finalized = false;
+bool        g_menu_focused = false;
+bool        g_proj_focused = false;
+bool        g_proj_visible = false;
+bool        g_was_streaming = false;
+int         g_hold_tries = 0;
 
 bool g_auto_start  = true;
 bool g_knob_cursor = false;
@@ -134,6 +153,26 @@ void write_shmem_state(const char* state_str) {
 bool file_exists(const char* path) {
     struct stat st;
     return ::stat(path, &st) == 0;
+}
+
+bool is_daemon_pid_alive() {
+    FILE* fp = std::fopen(carlink::kPidFilePath, "r");
+    if (!fp) return false;
+    int pid = 0;
+    bool ok = (std::fscanf(fp, "%d", &pid) == 1 && pid > 1);
+    std::fclose(fp);
+    if (!ok) return false;
+    return (::kill(static_cast<pid_t>(pid), 0) == 0);
+}
+
+bool is_overlay_streaming() {
+    FILE* fp = std::fopen(kOverlayFile, "r");
+    if (!fp) return false;
+    char buf[32] = "";
+    bool ok = (std::fgets(buf, sizeof(buf), fp) != nullptr);
+    std::fclose(fp);
+    if (!ok || std::strncmp(buf, "STREAMING", 9) != 0) return false;
+    return is_daemon_pid_alive();
 }
 
 void trim_inplace(char* s) {
@@ -532,12 +571,16 @@ bool resolve_bmw_api() {
         ::dlsym(RTLD_DEFAULT, "_ZN3bmw9PluginApp10addHandlerEjjRKNS_8DelegateIbRKNS_6ParcelEvvvEE"));
     g_api.trigger_event = reinterpret_cast<fn_trigger_event_t>(
         ::dlsym(RTLD_DEFAULT, "_ZN3bmw9PluginApp12triggerEventEj"));
+    g_api.plugin_post = reinterpret_cast<fn_plugin_post_t>(
+        ::dlsym(RTLD_DEFAULT, "_ZN3bmw9PluginApp4postEPNS_8RunnableEj"));
     g_api.update_bool = reinterpret_cast<fn_update_bool_t>(
         ::dlsym(RTLD_DEFAULT, "_ZN3bmw9PluginApp11updateModelEjb"));
     g_api.update_str = reinterpret_cast<fn_update_str_t>(
         ::dlsym(RTLD_DEFAULT, "_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringIcEE"));
     g_api.parcel_read_bool = reinterpret_cast<fn_parcel_read_bool_t>(
         ::dlsym(RTLD_DEFAULT, "_ZNK3bmw6Parcel8readBoolERb"));
+    g_api.runnable_vtbl = reinterpret_cast<void**>(
+        ::dlsym(RTLD_DEFAULT, "_ZTVN3bmw8RunnableE"));
 
     return g_api.bstr_ctor && g_api.bstr_dtor && g_api.plugin_ctor &&
            g_api.plugin_on_init && g_api.plugin_on_fin && g_api.add_handler1;
@@ -557,6 +600,10 @@ bool on_act_start(void* self, const void* /*parcel*/) {
 }
 
 bool on_act_stop(void* self, const void* /*parcel*/) {
+    if (is_overlay_streaming()) {
+        hmi_log("Action 22 ignored while CarLife+ overlay is on screen");
+        return true;
+    }
     hmi_log("Action 22: Force Stop");
     stop_daemon();
     refresh_settings_ui(self);
@@ -564,6 +611,10 @@ bool on_act_stop(void* self, const void* /*parcel*/) {
 }
 
 bool on_act_restart(void* self, const void* parcel) {
+    if (is_overlay_streaming()) {
+        hmi_log("Action 23 ignored while CarLife+ overlay is on screen");
+        return true;
+    }
     hmi_log("Action 23: Restart");
     stop_daemon();
     ::usleep(300000);
@@ -612,12 +663,30 @@ bool on_act_pf_uninstall(void* self, const void* /*parcel*/) {
     return true;
 }
 
+bool on_menu_focus(void* self, const void* parcel) {
+    bool focused = false;
+    if (g_api.parcel_read_bool && parcel) {
+        g_api.parcel_read_bool(parcel, &focused);
+    }
+    g_menu_focused = focused;
+    // If BACK or tilt-left popped HmiMain3D from State 13 back to our menu (State 10) while CarLife+
+    // is actively on screen, put HmiMain3D straight back onto inert State 13 so knob turns/pushes stay safe!
+    if (focused && self && g_api.trigger_event && is_overlay_streaming()) {
+        g_api.trigger_event(self, kEventShowProj);
+    }
+    return true;
+}
+
 bool on_settings_focus(void* self, const void* parcel) {
     bool focused = true;
     if (g_api.parcel_read_bool && parcel) {
         g_api.parcel_read_bool(parcel, &focused);
     }
     if (focused) {
+        if (self && g_api.trigger_event && is_overlay_streaming()) {
+            g_api.trigger_event(self, kEventShowProj);
+            return true;
+        }
         clear_boot_guard();
         refresh_settings_ui(self);
     }
@@ -629,10 +698,80 @@ bool on_proj_focus(void* /*self*/, const void* parcel) {
     if (g_api.parcel_read_bool && parcel) {
         g_api.parcel_read_bool(parcel, &focused);
     }
-    hmi_log(focused ? "State 13 focus: SHOW" : "State 13 focus: HIDE");
-    write_shmem_state(focused ? "FOREGROUND" : "BACKGROUND");
-    send_ipc_event(focused ? carlink::IPC_HMI_SHOW : carlink::IPC_HMI_HIDE);
+    g_proj_focused = focused;
+    if (focused) {
+        g_hold_tries = 0;
+        hmi_log("State 13 focus: SHOW");
+        write_shmem_state("FOREGROUND");
+        send_ipc_event(carlink::IPC_HMI_SHOW);
+    } else {
+        // Do NOT send IPC_HMI_HIDE when CarLife+ is actively streaming: BACK / OPTIONS / radio notices
+        // transiently unfocus State 13, and our 1s hold loop puts focus straight back onto State 13!
+        hmi_log("State 13 focus: LOST");
+        if (!is_overlay_streaming()) {
+            write_shmem_state("BACKGROUND");
+        }
+    }
     return true;
+}
+
+bool on_proj_visible(void* /*self*/, const void* parcel) {
+    bool vis = false;
+    if (g_api.parcel_read_bool && parcel) {
+        g_api.parcel_read_bool(parcel, &vis);
+    }
+    g_proj_visible = vis;
+    if (vis) {
+        g_hold_tries = 0;
+        if (!is_overlay_streaming()) {
+            send_ipc_event(carlink::IPC_HMI_SHOW);
+        }
+    }
+    return true;
+}
+
+void runnable_noop(void* /*r*/) {}
+
+void poll_runnable_tick(void* /*r*/) {
+    if (g_finalized || !g_app) return;
+
+    const bool streaming = is_overlay_streaming();
+    if (streaming && !g_was_streaming) {
+        g_hold_tries = 0;
+    }
+
+    if (streaming) {
+        if ((!g_proj_focused || !g_proj_visible) && g_hold_tries < 6 && g_api.trigger_event) {
+            ++g_hold_tries;
+            g_api.trigger_event(g_app, kEventShowProj);
+        }
+    } else if (g_was_streaming) {
+        g_hold_tries = 0;
+        if (g_proj_visible && g_api.trigger_event) {
+            g_api.trigger_event(g_app, kEventGoHome);
+        }
+    }
+    g_was_streaming = streaming;
+
+    if (g_api.plugin_post) {
+        g_api.plugin_post(g_app, &g_poll_runnable, 1000U);
+    }
+}
+
+void start_overlay_hold_poll(void* self) {
+    if (!self || !g_api.plugin_post || !g_api.trigger_event) return;
+    if (g_api.runnable_vtbl) {
+        std::memcpy(g_run_vtbl, g_api.runnable_vtbl, sizeof(g_run_vtbl));
+    } else {
+        g_run_vtbl[0] = nullptr;
+        g_run_vtbl[1] = nullptr;
+    }
+    g_run_vtbl[2] = reinterpret_cast<void*>(&runnable_noop);
+    g_run_vtbl[3] = reinterpret_cast<void*>(&runnable_noop);
+    g_run_vtbl[4] = reinterpret_cast<void*>(&poll_runnable_tick);
+    g_poll_runnable.vptr = g_run_vtbl + 2;
+    g_api.plugin_post(self, &g_poll_runnable, 1500U);
+    hmi_log("Scheduled 1s State 13 exclusivity hold poller on HmiMain3D dispatcher");
 }
 
 void reg_action(void* self, unsigned id, bool (*fn)(void*, const void*)) {
@@ -655,8 +794,12 @@ bool app_on_init(void* self) {
     reg_action(self, kActPfUninstall, &on_act_pf_uninstall);
 
     if (g_api.add_handler2) {
+        BmwActionDelegate d_menu = {self, &on_menu_focus};
+        g_api.add_handler2(self, kStateMenu, kHandlerFocus, &d_menu);
         BmwActionDelegate d_proj = {self, &on_proj_focus};
         g_api.add_handler2(self, kStateProj, kHandlerFocus, &d_proj);
+        BmwActionDelegate d_pvis = {self, &on_proj_visible};
+        g_api.add_handler2(self, kStateProj, kHandlerVisible, &d_pvis);
         BmwActionDelegate d_set = {self, &on_settings_focus};
         g_api.add_handler2(self, kStateSettings, kHandlerFocus, &d_set);
     }
@@ -666,6 +809,7 @@ bool app_on_init(void* self) {
     bool ok = g_api.plugin_on_init(self);
     if (ok) {
         clear_boot_guard();
+        start_overlay_hold_poll(self);
         if (!file_exists(kAutoStartFlag) && !g_autostart_scheduled) {
             pthread_t tid;
             if (::pthread_create(&tid, nullptr, &delayed_autostart_worker, nullptr) == 0) {
@@ -689,6 +833,7 @@ void app_on_error(void* /*self*/, unsigned code, const BmwBasicString* text) {
 
 void app_on_finalize(void* self) {
     hmi_log("app_on_finalize invoked");
+    g_finalized = true;
     if (g_ipc_fd >= 0) {
         ::close(g_ipc_fd);
         g_ipc_fd = -1;

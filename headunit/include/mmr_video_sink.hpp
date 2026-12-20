@@ -3,6 +3,7 @@
 #include "rtp_ts_demuxer.hpp"
 
 #include <stdint.h>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -10,27 +11,28 @@ namespace carlink {
 namespace media {
 
 static const char* kDefaultAnnexbFifo = "/var/opt/carlink/annexb.fifo";
+static const char* kShmemOverlayFile  = "/dev/shmem/nbt-carlink-overlay";
 
 /**
  * Universal BMW NBT EVO (ID5/ID6) Hardware H.264 Video Sink via QNX mm-renderer
  * + mdevpush:/dev/name/local/mdev (TI OMAP5432 IVA-HD) + LayerManager surface "1283".
- *
- * Uses the exact car-verified BMW CarPlay / NBT-AAD hardware decoder path:
- *  - Preloads /opt/conn/lib/carplay/libstrm.so.1 (RTLD_GLOBAL) + libmmrndclient.so.1
- *  - Attaches output screen:/any?winid=1283&nodstviewport=0&dstx=0&dsty=0&dstw=W&dsth=H
- *  - Attaches input  mdevpush:/dev/name/local/mdev?fourcc=H264&queue_capacity=60&...
- *  - Opens /dev/name/local/mdev via QNX name_open() and pushes Annex-B H.264 frames via
- *    MsgSendvs_r (Message 5 Sync, Message 2 Format, Message 4 SPS/PPS, Message 3 Data+PTS)
- *  - Controls visibility cleanly via /opt/sys/bin/LayerManagerControl on isolated surface 1283
- *    (1280 = factory CarPlay, 1282 = NBT-AAD, 1283 = NBT-CarLink)
  */
 class MmrVideoSink {
 public:
     MmrVideoSink();
     ~MmrVideoSink();
 
-    bool init(uint32_t width, uint32_t height, uint32_t fps = 30);
+    bool init(uint32_t panel_width, uint32_t panel_height, uint32_t fps = 30);
     void shutdown();
+
+    // Update actual H.264 stream dimensions (from 0x10008 or SPS) while keeping output full-panel!
+    void set_stream_dimensions(uint32_t stream_w, uint32_t stream_h);
+    void set_sps_size_callback(std::function<void(uint32_t, uint32_t)> cb) { on_sps_size_changed_ = cb; }
+
+    uint32_t panel_width() const { return width_; }
+    uint32_t panel_height() const { return height_; }
+    uint32_t stream_width() const { return stream_width_; }
+    uint32_t stream_height() const { return stream_height_; }
 
     // Lazily create clvideoctx + mdevpush pipeline when a phone session starts streaming
     bool ensure_mmr_connected();
@@ -39,6 +41,10 @@ public:
 
     void set_visible(bool visible);
     bool is_visible() const { return visible_; }
+
+    // Periodic 1s check while visible: verifies LayerManager surface 1283 exists (~1s after 1st post)
+    // and enforces full-panel source/destination regions even on VFR static screens!
+    void on_timer_tick();
 
     // Push complete Annex-B H.264 AccessUnit into TI IVA-HD via /dev/name/local/mdev
     bool submit_h264_frame(const AccessUnit& au);
@@ -52,20 +58,28 @@ public:
     // Full live self-test: attach mdevpush + mmr_play + name_open(/dev/name/local/mdev) + Sync + cleanup
     static bool probe_mdev(uint32_t width, uint32_t height, uint32_t fps, std::string* out_report);
 
+    // Parse real cropped width x height out of an H.264 SPS NAL unit (starts with 0x67 / nal_type==7)
+    static bool parse_h264_sps_dimensions(const uint8_t* nal, size_t nal_len, uint32_t* out_w, uint32_t* out_h);
+
 private:
-    void cache_sps_pps_if_present(const uint8_t* data, size_t len);
+    bool cache_sps_pps_if_present(const uint8_t* data, size_t len, uint32_t* new_sps_w, uint32_t* new_sps_h);
     void apply_layer_visibility(bool visible);
 
     bool                 initialized_;
     bool                 mmr_ready_;
     bool                 mdev_handshake_done_;
     bool                 visible_;
+    bool                 surface_verified_;
+    bool                 frames_skipped_while_hidden_;
     bool                 wait_for_idr_;
     uint32_t             width_;
     uint32_t             height_;
+    uint32_t             stream_width_;
+    uint32_t             stream_height_;
     uint32_t             fps_;
     uint64_t             submitted_frames_;
     std::vector<uint8_t> cached_sps_pps_;
+    std::function<void(uint32_t, uint32_t)> on_sps_size_changed_;
 
     struct Impl;
     Impl* impl_;
