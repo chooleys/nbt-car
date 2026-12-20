@@ -1,4 +1,5 @@
 #include "ble_advertiser.hpp"
+#include "bmw_input.hpp"
 #include "carlife_hu.hpp"
 #include "carlink_ipc.hpp"
 #include "iccoa_ucar_v2.hpp"
@@ -197,7 +198,29 @@ void print_wfd_wifi_credentials() {
 
 } // namespace
 
+void ensure_qnx_runtime_env() {
+#ifdef __QNX_NBT_EVO__
+    const char* cur_path = std::getenv("PATH");
+    if (!cur_path || std::strstr(cur_path, "/opt/sys/bin") == nullptr) {
+        ::setenv("PATH", "/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin:/opt/sys/bin:/opt/conn/bin:/opt/car/bin:/opt/core/bin", 1);
+    }
+    const char* cur_ld = std::getenv("LD_LIBRARY_PATH");
+    if (!cur_ld || std::strstr(cur_ld, "/opt/sys/lib") == nullptr) {
+        char ld_buf[768];
+        if (cur_ld && *cur_ld) {
+            std::snprintf(ld_buf, sizeof(ld_buf),
+                          "/opt/sys/lib:/opt/os/lib:/opt/core/lib:/opt/car/lib:/boot/lib:/lib:/usr/lib:%s", cur_ld);
+        } else {
+            std::snprintf(ld_buf, sizeof(ld_buf),
+                          "/opt/sys/lib:/opt/os/lib:/opt/core/lib:/opt/car/lib:/boot/lib:/lib:/usr/lib");
+        }
+        ::setenv("LD_LIBRARY_PATH", ld_buf, 1);
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
+    ensure_qnx_runtime_env();
     // Line-buffer stdout & unbuffer stderr so logs flush live to /var/opt/carlink/carlink.log
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -211,8 +234,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.1-id6-universal (QNX 6.5.0 armv7 | CarLife+AutoMMR+WFDDirect+Beacon17239+OEMIcon)\n");
+            std::printf("nbt-carlinkd 1.0.2-id6-universal (QNX 6.5.0 armv7 | CarLife+1280x480+Touch30567+MOSTKnob+AESInput)\n");
             return 0;
+        } else if (std::strcmp(argv[i], "--probe-input") == 0) {
+            std::string report;
+            bool ok = carlink::BmwInputManager::probe_input(&report);
+            std::printf("INPUT_PROBE=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
+            return ok ? 0 : 1;
         } else if (std::strcmp(argv[i], "--probe-mmr") == 0) {
             std::string report;
             bool ok = carlink::media::MmrVideoSink::probe_mmr(&report);
@@ -257,7 +285,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.1-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.2-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -361,11 +389,38 @@ int main(int argc, char** argv) {
             video_renderer.release_session();
         }
     };
+    carlife_cbs.on_video_size_changed = [&video_renderer](uint32_t sw, uint32_t sh) {
+        video_renderer.set_stream_dimensions(sw, sh);
+    };
     carlife_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
         video_renderer.submit_h264_frame(au);
     };
     carlink::protocol::CarlifeHuServer carlife_hu(cfg, carlife_cbs);
+    video_renderer.set_sps_size_callback([&carlife_hu](uint32_t sw, uint32_t sh) {
+        carlife_hu.set_stream_size(sw, sh);
+    });
     carlife_hu.start();
+
+    // Start Native BMW ID5/ID6 Hardware Input Capture (UDP 30567 Multi-Touch + MOST 0xE5/0x15 iDrive Knob & MFL)
+    carlink::BmwInputCallbacks input_cbs;
+    input_cbs.is_overlay_visible = [&video_renderer]() -> bool {
+        return video_renderer.is_visible();
+    };
+    input_cbs.is_streaming = [&carlife_hu, &session_state]() -> bool {
+        return carlife_hu.is_streaming() || session_state == carlink::STATE_STREAMING;
+    };
+    input_cbs.on_touch_action = [&carlife_hu](int act, int x0, int y0, int x1, int y1) {
+        carlife_hu.send_touch_action(act, x0, y0, x1, y1);
+    };
+    input_cbs.on_hard_key = [&carlife_hu](int kc) {
+        carlife_hu.send_hard_key(kc);
+    };
+    input_cbs.on_exit_to_idrive = [&hmi_foreground, &video_renderer]() {
+        hmi_foreground = false;
+        video_renderer.set_visible(false);
+    };
+    carlink::BmwInputManager bmw_input(cfg, hu_prof.has_touchscreen, input_cbs);
+    bmw_input.start();
 
     // Wire WFD RTSP M1-M7 Sink Engine
     carlink::protocol::WfdCallbacks wfd_cbs;
@@ -444,6 +499,7 @@ int main(int argc, char** argv) {
         uint64_t now_s = static_cast<uint64_t>(std::time(nullptr));
         ucar_session.on_timer_tick(now_s);
         usb_mgr.on_timer_tick(now_s);
+        video_renderer.on_timer_tick();
         if (ret == 0) continue;
 
         // High-priority media path: drain UDP RTP/MPEG-TS packet
@@ -638,6 +694,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    bmw_input.stop();
     carlife_hu.stop();
     usb_mgr.stop();
     video_renderer.shutdown();

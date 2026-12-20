@@ -1,0 +1,1217 @@
+#include "bmw_input.hpp"
+
+#include <arpa/inet.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dlfcn.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <vector>
+
+namespace carlink {
+
+namespace {
+
+static const uint16_t    kBmwTouchUdpPort = 30567U;
+static const char* const kTouchPeerPath   = "/var/opt/carlink/touch-peer";
+
+// Android KeyEvent codes understood by CarLife+ 0x68008 dispatchKeyEvent
+enum AndroidKeyCode {
+    AKEY_HOME             = 3,
+    AKEY_BACK             = 4,
+    AKEY_DPAD_UP          = 19,
+    AKEY_DPAD_DOWN        = 20,
+    AKEY_DPAD_LEFT        = 21,
+    AKEY_DPAD_RIGHT       = 22,
+    AKEY_DPAD_CENTER      = 23,
+    AKEY_MEDIA_PLAY_PAUSE = 85,
+    AKEY_MEDIA_NEXT       = 87,
+    AKEY_MEDIA_PREVIOUS   = 88
+};
+
+// ============================================================================
+// Part 1: BMW ID5/ID6 Touch PDU Reassembler & Parser (UDP :30567, 0xB0048002)
+// ============================================================================
+enum {
+    kTouchMaxContacts = 5,
+    kTouchHdrBytes    = 16,
+    kTouchRecBytes    = 8,
+    kTouchStreamRec   = 4,
+    kTouchMaxRecs     = 32,
+    kTouchMaxMsgs     = 4
+};
+
+struct TouchContact {
+    int id;
+    int state; // 1=down, 2=move, 3=up
+    int x;
+    int y;
+    int size;
+};
+
+struct TouchMsg {
+    uint8_t d[kTouchMaxRecs * 4];
+    int     recs;
+    uint8_t seq0;
+    uint8_t seq1;
+};
+
+bool is_touch_pdu(const uint8_t* b, size_t n) {
+    return b && n >= 4 && b[0] == 0xB0 && b[1] == 0x04 && b[2] == 0x80 && b[3] == 0x02;
+}
+
+bool has_touch_marker(const TouchMsg& m) {
+    return m.recs > 3 && m.d[3 * 4 + 2] == 0x40;
+}
+
+bool is_non_touch_message(const TouchMsg& m) {
+    if (has_touch_marker(m)) return false;
+    const int base = kTouchStreamRec * 4;
+    return (m.recs * 4 - base < 2) || (m.d[base + 1] == 0);
+}
+
+int parse_touch_stream(const TouchMsg& m, TouchContact* out, int max_out, int* declared) {
+    if (declared) *declared = 0;
+    const int base  = kTouchStreamRec * 4;
+    const int avail = m.recs * 4 - base;
+    if (avail < 2) return -1;
+    const uint8_t* s = m.d + base;
+    int count = s[1];
+    if (declared) *declared = count;
+    if (count > kTouchMaxContacts) count = kTouchMaxContacts;
+    int k = 0;
+    for (int c = 0; c < count && k < max_out; ++c) {
+        const int i0 = 2 + 6 * c;
+        if (i0 + 5 >= avail) break;
+        TouchContact& t = out[k];
+        t.x     = (static_cast<int>(s[i0]) << 8) | s[i0 + 1];
+        t.y     = (static_cast<int>(s[i0 + 2]) << 8) | s[i0 + 3];
+        t.size  = s[i0 + 4];
+        t.state = (s[i0 + 5] >> 4) & 0x0F;
+        t.id    = s[i0 + 5] & 0x0F;
+        if (t.state < 1 || t.state > 3) continue;
+        if (t.id < 0 || t.id >= kTouchMaxContacts) continue;
+        ++k;
+    }
+    return k;
+}
+
+class TouchReassembler {
+public:
+    TouchReassembler() : open_(false), last_seq_(0) {
+        cur_.recs = 0;
+        cur_.seq0 = 0;
+        cur_.seq1 = 0;
+    }
+
+    void reset() {
+        open_     = false;
+        last_seq_ = 0;
+        cur_.recs = 0;
+    }
+
+    int feed(const uint8_t* buf, size_t n, TouchMsg* out, int max_msgs) {
+        if (!buf || n < static_cast<size_t>(kTouchHdrBytes + kTouchRecBytes)) return -1;
+        if (!is_touch_pdu(buf, n)) return -1;
+        const uint32_t len = (static_cast<uint32_t>(buf[4]) << 24) |
+                             (static_cast<uint32_t>(buf[5]) << 16) |
+                             (static_cast<uint32_t>(buf[6]) << 8) |
+                             static_cast<uint32_t>(buf[7]);
+        if (len + 8U < n && len + 8U >= static_cast<uint32_t>(kTouchHdrBytes + kTouchRecBytes)) {
+            n = len + 8U;
+        }
+        const size_t recs = (n - kTouchHdrBytes) / kTouchRecBytes;
+        int done = 0;
+        for (size_t r = 0; r < recs; ++r) {
+            const uint8_t* rec = buf + kTouchHdrBytes + kTouchRecBytes * r;
+            const uint8_t type = rec[1];
+            if (rec[0] != 0x00 || (type & 0xC0U) != 0xC0U) {
+                reset();
+                return done > 0 ? done : -1;
+            }
+            const bool start = (type & 0x04U) != 0;
+            const bool end   = (type & 0x02U) != 0;
+            if (start) {
+                open_     = true;
+                cur_.recs = 0;
+                cur_.seq0 = rec[3];
+            } else if (!open_) {
+                continue;
+            } else if (rec[3] != static_cast<uint8_t>(last_seq_ + 1U)) {
+                reset();
+                continue;
+            }
+            last_seq_ = rec[3];
+            if (cur_.recs >= kTouchMaxRecs) {
+                reset();
+                continue;
+            }
+            for (int i = 0; i < 4; ++i) {
+                cur_.d[cur_.recs * 4 + i] = rec[4 + i];
+            }
+            ++cur_.recs;
+            if (end) {
+                cur_.seq1 = rec[3];
+                if (out && done < max_msgs) {
+                    out[done++] = cur_;
+                }
+                open_     = false;
+                cur_.recs = 0;
+            }
+        }
+        return done;
+    }
+
+private:
+    TouchMsg cur_;
+    bool     open_;
+    uint8_t  last_seq_;
+};
+
+struct TouchPtr {
+    int id;
+    int x;
+    int y;
+};
+
+struct TouchEventOut {
+    int      action; // 0=DOWN, 1=UP, 2=MOVE, 5=POINTER_DOWN, 6=POINTER_UP
+    int      index;
+    int      n;
+    TouchPtr p[kTouchMaxContacts];
+};
+
+void fill_active_pointers(TouchEventOut& e, const bool* active, const int* cx, const int* cy,
+                          int ns, int which) {
+    e.n      = 0;
+    e.index  = 0;
+    e.action = 2;
+    for (int j = 0; j < ns && e.n < kTouchMaxContacts; ++j) {
+        if (active[j]) {
+            if (j == which) e.index = e.n;
+            e.p[e.n].id = j;
+            e.p[e.n].x  = cx[j];
+            e.p[e.n].y  = cy[j];
+            ++e.n;
+        }
+    }
+}
+
+void emit_finger_up(TouchEventOut& e, bool* active, int* cx, int* cy,
+                    int ns, int k, int x, int y) {
+    cx[k] = x;
+    cy[k] = y;
+    int cnt = 0;
+    for (int j = 0; j < ns; ++j) {
+        if (active[j]) ++cnt;
+    }
+    fill_active_pointers(e, active, cx, cy, ns, k);
+    e.action  = (cnt <= 1) ? 1 : 6;
+    active[k] = false;
+}
+
+int bind_touch_udp_port(uint16_t port) {
+    int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    ::setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port);
+    if (::bind(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(s);
+        return -1;
+    }
+    return s;
+}
+
+bool parse_peer_addr(const char* txt, struct sockaddr_in* out) {
+    if (!txt || !*txt || !out) return false;
+    char ip[32];
+    const char* colon = std::strchr(txt, ':');
+    size_t len = colon ? static_cast<size_t>(colon - txt) : std::strlen(txt);
+    if (len == 0 || len >= sizeof(ip)) return false;
+    std::memcpy(ip, txt, len);
+    ip[len] = '\0';
+    std::memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    if (::inet_pton(AF_INET, ip, &out->sin_addr) != 1) return false;
+    uint16_t port = colon ? static_cast<uint16_t>(std::strtoul(colon + 1, nullptr, 10)) : 30501U;
+    out->sin_port = htons(port > 0 ? port : 30501U);
+    return true;
+}
+
+bool load_cached_touch_peer(struct sockaddr_in* out) {
+    static const char* const kCandidates[] = {
+        kTouchPeerPath,
+        "/var/opt/aa/touch-peer"
+    };
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
+        FILE* fp = std::fopen(kCandidates[i], "r");
+        if (!fp) continue;
+        char line[64] = "";
+        bool ok = std::fgets(line, sizeof(line), fp) != nullptr;
+        std::fclose(fp);
+        if (!ok) continue;
+        size_t l = std::strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n' || line[l - 1] == ' ')) {
+            line[--l] = '\0';
+        }
+        if (parse_peer_addr(line, out)) return true;
+    }
+    return false;
+}
+
+void save_cached_touch_peer(const struct sockaddr_in& peer) {
+    ::mkdir(kRuntimeDir, 0755);
+    FILE* fp = std::fopen(kTouchPeerPath, "w");
+    if (!fp) return;
+    char ip[32] = "";
+    ::inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+    std::fprintf(fp, "%s:%u\n", ip, static_cast<unsigned>(ntohs(peer.sin_port)));
+    std::fclose(fp);
+}
+
+int clamp_int(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+int read_live_knob_mode(int fallback_mode) {
+    static time_t s_last_check = 0;
+    static int    s_cached     = -1;
+    time_t now = std::time(nullptr);
+    if (s_cached >= 0 && (now - s_last_check) < 2) {
+        return s_cached;
+    }
+    s_last_check = now;
+    s_cached     = fallback_mode;
+    FILE* fp = std::fopen(kDefaultConfig, "r");
+    if (!fp) return s_cached;
+    char line[160];
+    while (std::fgets(line, sizeof(line), fp)) {
+        const char* p = std::strstr(line, "knob_mode");
+        if (!p) continue;
+        const char* eq = std::strchr(p, '=');
+        if (!eq) continue;
+        s_cached = (std::atoi(eq + 1) != 0) ? 1 : 0;
+        break;
+    }
+    std::fclose(fp);
+    return s_cached;
+}
+
+// ============================================================================
+// Part 2: Runtime-Loaded Colibry DSI Client for Observe-Only MOST 0xE5 / 0x15
+// ============================================================================
+typedef void (*FnConnCtor)(void*);
+typedef int  (*FnConnAdd)(void*, void*);
+typedef void (*FnConnStart)(void*);
+typedef void (*FnCliCtor)(void*, const char*, const char*, int, int);
+typedef void (*FnSetNotif)(void*, unsigned);
+typedef void (*FnStreamCtor)(void*, void*, void*, int, unsigned, unsigned, unsigned,
+                             const void*, const void*, int);
+typedef void (*FnStreamWrite)(void*, const void*, unsigned);
+typedef int  (*FnStreamSend)(void*, int);
+typedef void (*FnStreamDtor)(void*);
+
+struct ColibrySyms {
+    void*         lib;
+    FnConnCtor    conn_ctor;
+    FnConnAdd     conn_add;
+    FnConnStart   conn_start;
+    FnCliCtor     cli_ctor;
+    FnSetNotif    set_notif;
+    FnStreamCtor  stream_ctor;
+    FnStreamWrite stream_write;
+    FnStreamSend  stream_send;
+    FnStreamDtor  stream_dtor;
+    void*         vtable;
+    bool          loaded;
+};
+
+ColibrySyms     g_dsi_syms = {};
+pthread_mutex_t g_dsi_mu   = PTHREAD_MUTEX_INITIALIZER;
+
+bool ensure_colibry_loaded(std::string* out_err = nullptr) {
+    pthread_mutex_lock(&g_dsi_mu);
+    if (g_dsi_syms.loaded) {
+        pthread_mutex_unlock(&g_dsi_mu);
+        return true;
+    }
+
+    static const char* const kLibPaths[] = {
+        "/opt/sys/lib/libsys_dsi_colibry.cpp-ne.so.8",
+        "/fs/sda0/opt/sys/lib/libsys_dsi_colibry.cpp-ne.so.8",
+        "libsys_dsi_colibry.cpp-ne.so.8"
+    };
+    void* lib = nullptr;
+    for (size_t i = 0; i < sizeof(kLibPaths) / sizeof(kLibPaths[0]); ++i) {
+        lib = ::dlopen(kLibPaths[i], RTLD_NOW | RTLD_GLOBAL);
+        if (lib) break;
+    }
+    if (!lib) {
+        if (out_err) *out_err = "libsys_dsi_colibry.cpp-ne.so.8 not found";
+        pthread_mutex_unlock(&g_dsi_mu);
+        return false;
+    }
+
+    g_dsi_syms.lib          = lib;
+    g_dsi_syms.conn_ctor    = reinterpret_cast<FnConnCtor>(::dlsym(lib, "_ZN14CDSIConnectionC1Ev"));
+    g_dsi_syms.conn_add     = reinterpret_cast<FnConnAdd>(::dlsym(lib, "_ZN14CDSIConnection3addER10CDSIClient"));
+    g_dsi_syms.conn_start   = reinterpret_cast<FnConnStart>(::dlsym(lib, "_ZN14CDSIConnection5startEv"));
+    g_dsi_syms.cli_ctor     = reinterpret_cast<FnCliCtor>(::dlsym(lib, "_ZN10CDSIClientC1EPKcS1_ii"));
+    g_dsi_syms.set_notif    = reinterpret_cast<FnSetNotif>(::dlsym(lib, "_ZN10CDSIClient15setNotificationEj"));
+    g_dsi_syms.stream_ctor  = reinterpret_cast<FnStreamCtor>(::dlsym(
+        lib, "_ZN11CDSIOStreamC1ER11CDSIChannelP13CDSITCPSocketiN3DSI11RequestTypeENS4_7CommandEjRK8SPartyIDS9_i"));
+    g_dsi_syms.stream_write = reinterpret_cast<FnStreamWrite>(::dlsym(lib, "_ZN11CDSIOStream5writeEPKvj"));
+    g_dsi_syms.stream_send  = reinterpret_cast<FnStreamSend>(::dlsym(lib, "_ZN11CDSIOStream4sendEi"));
+    g_dsi_syms.stream_dtor  = reinterpret_cast<FnStreamDtor>(::dlsym(lib, "_ZN11CDSIOStreamD1Ev"));
+    g_dsi_syms.vtable       = ::dlsym(lib, "_ZTV10CDSIClient");
+
+    if (!g_dsi_syms.conn_ctor || !g_dsi_syms.conn_add || !g_dsi_syms.conn_start ||
+        !g_dsi_syms.cli_ctor || !g_dsi_syms.set_notif || !g_dsi_syms.stream_ctor ||
+        !g_dsi_syms.stream_write || !g_dsi_syms.stream_send || !g_dsi_syms.stream_dtor ||
+        !g_dsi_syms.vtable) {
+        if (out_err) *out_err = "Required CDSIClient/CDSIConnection symbols missing";
+        std::memset(&g_dsi_syms, 0, sizeof(g_dsi_syms));
+        pthread_mutex_unlock(&g_dsi_mu);
+        return false;
+    }
+
+    g_dsi_syms.loaded = true;
+    pthread_mutex_unlock(&g_dsi_mu);
+    return true;
+}
+
+uint16_t rd_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t rd_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void put_le32(std::vector<uint8_t>& v, uint32_t x) {
+    while ((v.size() % 4U) != 0U) v.push_back(0);
+    v.push_back(static_cast<uint8_t>(x & 0xffU));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xffU));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xffU));
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xffU));
+}
+
+void put_le16(std::vector<uint8_t>& v, uint16_t x) {
+    while ((v.size() % 2U) != 0U) v.push_back(0);
+    v.push_back(static_cast<uint8_t>(x & 0xffU));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xffU));
+}
+
+void put_dsi_string(std::vector<uint8_t>& v, const char* s) {
+    uint32_t n = static_cast<uint32_t>(std::strlen(s)) + 1U;
+    put_le32(v, n);
+    v.insert(v.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + n);
+    while ((v.size() % 4U) != 0U) v.push_back(0);
+}
+
+// MOSTSubSystem.DSYSMOSTServer 4.5 observe-only protocol IDs
+static const uint32_t kReqRegisterDevCtrls = 0x1U;
+static const uint32_t kReqRegisterClient   = 0xFU;
+static const uint32_t kInfoClientResponse  = 0x80000000U;
+static const uint32_t kInfoMessage         = 0x80000001U;
+static const uint32_t kAttrCommState       = 0xC0000000U;
+static const uint32_t kClientSubscriptions[] = {
+    0xC0000002U, 0xC0000003U, 0xC0000001U, 0x80000001U, 0x80000002U,
+    0x80000003U, 0x80000004U, 0x80000005U, 0x80000006U, 0x80000007U
+};
+
+int tilt_clock_to_dpad(unsigned dir) {
+    if (dir == 0 || dir > 12) return 0;
+    if (dir == 12 || dir <= 2) return AKEY_DPAD_UP;
+    if (dir <= 5) return AKEY_DPAD_RIGHT;
+    if (dir <= 8) return AKEY_DPAD_DOWN;
+    return AKEY_DPAD_LEFT;
+}
+
+int ccs_bitmask_to_dpad(unsigned dir) {
+    switch (dir) {
+        case 1: return AKEY_DPAD_UP;
+        case 2: return AKEY_DPAD_RIGHT;
+        case 4: return AKEY_DPAD_DOWN;
+        case 8: return AKEY_DPAD_LEFT;
+        default: return 0;
+    }
+}
+
+} // namespace
+
+struct BmwInputManager::Impl {
+    DaemonConfig      cfg;
+    bool              has_touchscreen;
+    BmwInputCallbacks cbs;
+
+    volatile bool     running;
+    pthread_t         touch_thread;
+    bool              touch_thread_started;
+
+    // Colibry DSI MOST observer state
+    void*             dsi_conn;
+    char*             dsi_cli;
+    void**            dsi_vtbl;
+    volatile bool     dsi_attached;
+    int               most_stage;
+    pthread_mutex_t   dsi_send_mu;
+
+    // CCS35up & CCS rotary / button state
+    int               ccs35_inst; // auto-latched front controller instance (e.g. 0x03, 0x10, 0x05)
+    int               last_pos;
+    int               tilt_key;
+    bool              push_down;
+    bool              slot_down[7]; // 0=MENU, 1=BACK, 2=OPTIONS, 3=COM, 4=MEDIA, 5=NAV, 6=MAP
+
+    int               ccs_last_pos;
+    int               ccs_tilt_key;
+    bool              ccs_push_down;
+    bool              ccs_slot_down[7];
+
+    // MFL steering-wheel skip button state
+    bool              mfl_next_down;
+    bool              mfl_prev_down;
+
+    // Virtual cursor coordinates (used when knob_mode == 1 in Settings)
+    int               cursor_x;
+    int               cursor_y;
+
+    static Impl*      s_active_instance;
+
+    Impl(const DaemonConfig& c, bool touch, const BmwInputCallbacks& cb)
+        : cfg(c),
+          has_touchscreen(touch),
+          cbs(cb),
+          running(false),
+          touch_thread_started(false),
+          dsi_conn(nullptr),
+          dsi_cli(nullptr),
+          dsi_vtbl(nullptr),
+          dsi_attached(false),
+          most_stage(0),
+          ccs35_inst(-1),
+          last_pos(-1),
+          tilt_key(0),
+          push_down(false),
+          ccs_last_pos(-1),
+          ccs_tilt_key(0),
+          ccs_push_down(false),
+          mfl_next_down(false),
+          mfl_prev_down(false),
+          cursor_x(static_cast<int>((c.width > 0 ? c.width : 1280) / 2)),
+          cursor_y(static_cast<int>((c.height > 0 ? c.height : 480) / 2)) {
+        std::memset(slot_down, 0, sizeof(slot_down));
+        std::memset(ccs_slot_down, 0, sizeof(ccs_slot_down));
+        pthread_mutex_init(&dsi_send_mu, nullptr);
+    }
+
+    ~Impl() {
+        pthread_mutex_destroy(&dsi_send_mu);
+    }
+
+    void reset_decoder_state() {
+        last_pos      = -1;
+        tilt_key      = 0;
+        push_down     = false;
+        ccs_last_pos  = -1;
+        ccs_tilt_key  = 0;
+        ccs_push_down = false;
+        mfl_next_down = false;
+        mfl_prev_down = false;
+        std::memset(slot_down, 0, sizeof(slot_down));
+        std::memset(ccs_slot_down, 0, sizeof(ccs_slot_down));
+    }
+
+    // ---- Touch Thread (UDP :30567) ----
+    static void* touch_thread_entry(void* arg) {
+        static_cast<Impl*>(arg)->touch_loop();
+        return nullptr;
+    }
+
+    void dispatch_touch_event(const TouchEventOut& e) {
+        if (!cbs.on_touch_action || e.n <= 0) return;
+        if (e.action == 0) {
+            // ACTION_DOWN (1st finger)
+            cbs.on_touch_action(0, e.p[0].x, e.p[0].y, -1, -1);
+        } else if (e.action == 1) {
+            // ACTION_UP (last finger)
+            cbs.on_touch_action(1, e.p[0].x, e.p[0].y, -1, -1);
+        } else if (e.action == 2) {
+            // ACTION_MOVE (1 or 2 fingers)
+            if (e.n >= 2) {
+                cbs.on_touch_action(2, e.p[0].x, e.p[0].y, e.p[1].x, e.p[1].y);
+            } else {
+                cbs.on_touch_action(2, e.p[0].x, e.p[0].y, -1, -1);
+            }
+        } else if (e.action == 5 && e.n >= 2) {
+            // ACTION_POINTER_DOWN (2nd finger)
+            int idx = (e.index == 0) ? 0 : 1;
+            cbs.on_touch_action(5 | (idx << 8), e.p[0].x, e.p[0].y, e.p[1].x, e.p[1].y);
+        } else if (e.action == 6 && e.n >= 2) {
+            // ACTION_POINTER_UP (one of 2 fingers lifted)
+            int idx = (e.index == 0) ? 0 : 1;
+            cbs.on_touch_action(6 | (idx << 8), e.p[0].x, e.p[0].y, e.p[1].x, e.p[1].y);
+        }
+    }
+
+    void touch_loop() {
+        int sock = -1;
+        int bind_fails = 0;
+        const int max_x = static_cast<int>(cfg.width > 0 ? cfg.width : 1280) - 1;
+        const int max_y = static_cast<int>(cfg.height > 0 ? cfg.height : 480) - 1;
+
+        bool active[kTouchMaxContacts];
+        bool need_down[kTouchMaxContacts];
+        int  cx[kTouchMaxContacts];
+        int  cy[kTouchMaxContacts];
+        for (int j = 0; j < kTouchMaxContacts; ++j) {
+            active[j] = need_down[j] = false;
+            cx[j] = cy[j] = 0;
+        }
+
+        TouchReassembler reasm;
+        bool    have_msg  = false;
+        uint8_t prev_seq0 = 0;
+        uint8_t prev_seq1 = 0;
+        bool    first_logged = false;
+
+        struct sockaddr_in peer;
+        bool have_peer = load_cached_touch_peer(&peer);
+        if (have_peer) {
+            char ip[32] = "";
+            ::inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            std::printf("[BMW-TOUCH] Loaded cached touch controller peer %s:%u\n",
+                        ip, static_cast<unsigned>(ntohs(peer.sin_port)));
+        }
+
+        struct timeval last_frame;
+        ::gettimeofday(&last_frame, nullptr);
+
+        while (running) {
+            const bool want = cbs.is_overlay_visible && cbs.is_overlay_visible();
+            if (!want && sock >= 0) {
+                ::close(sock);
+                sock = -1;
+                for (int j = 0; j < kTouchMaxContacts; ++j) {
+                    active[j] = need_down[j] = false;
+                }
+                reasm.reset();
+                have_msg = false;
+                std::printf("[BMW-TOUCH] Released UDP %u -> native BMW iDrive gets touch\n", kBmwTouchUdpPort);
+            }
+            if (want && sock < 0) {
+                sock = bind_touch_udp_port(kBmwTouchUdpPort);
+                if (sock < 0) {
+                    if (++bind_fails <= 5) {
+                        std::fprintf(stderr, "[BMW-TOUCH] bind UDP %u failed: %s\n",
+                                     kBmwTouchUdpPort, std::strerror(errno));
+                    }
+                    ::usleep(200000);
+                    continue;
+                }
+                bind_fails = 0;
+                ::gettimeofday(&last_frame, nullptr);
+                std::printf("[BMW-TOUCH] Acquired UDP %u -> forwarding ID6 multi-touch to CarLife+ (0..%d x 0..%d)\n",
+                            kBmwTouchUdpPort, max_x, max_y);
+                if (have_peer) {
+                    ::connect(sock, reinterpret_cast<const struct sockaddr*>(&peer), sizeof(peer));
+                }
+            }
+            if (sock < 0) {
+                ::usleep(80000);
+                continue;
+            }
+
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sock, &rfds);
+            struct timeval tv;
+            tv.tv_sec  = 0;
+            tv.tv_usec = 80000;
+            int sr = ::select(sock + 1, &rfds, nullptr, nullptr, &tv);
+            if (sr < 0) {
+                if (errno == EINTR) continue;
+                ::usleep(80000);
+                continue;
+            }
+
+            TouchEventOut evs[16];
+            int ne = 0;
+
+            struct timeval now;
+            ::gettimeofday(&now, nullptr);
+            {
+                long gap_ms = (now.tv_sec - last_frame.tv_sec) * 1000L +
+                              (now.tv_usec - last_frame.tv_usec) / 1000L;
+                int cnt = 0;
+                for (int j = 0; j < kTouchMaxContacts; ++j) {
+                    if (active[j]) ++cnt;
+                }
+                if (cnt > 0 && gap_ms >= 400L) {
+                    for (int k = 0; k < kTouchMaxContacts && ne < 16; ++k) {
+                        if (active[k]) {
+                            emit_finger_up(evs[ne++], active, cx, cy, kTouchMaxContacts, k, cx[k], cy[k]);
+                            need_down[k] = true;
+                        }
+                    }
+                }
+            }
+
+            if (sr > 0) {
+                uint8_t buf[2048];
+                struct sockaddr_in src;
+                socklen_t sl = sizeof(src);
+                std::memset(&src, 0, sizeof(src));
+                ssize_t n = ::recvfrom(sock, buf, sizeof(buf), 0,
+                                       reinterpret_cast<struct sockaddr*>(&src), &sl);
+                if (n > 0 && is_touch_pdu(buf, static_cast<size_t>(n))) {
+                    if (!have_peer && src.sin_family == AF_INET && src.sin_addr.s_addr != 0) {
+                        peer      = src;
+                        have_peer = true;
+                        if (::connect(sock, reinterpret_cast<const struct sockaddr*>(&peer), sizeof(peer)) == 0) {
+                            save_cached_touch_peer(peer);
+                            char ip[32] = "";
+                            ::inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+                            std::printf("[BMW-TOUCH] Connected UDP socket to touch controller %s:%u (gestures stay on iDrive)\n",
+                                        ip, static_cast<unsigned>(ntohs(peer.sin_port)));
+                        }
+                    }
+
+                    TouchMsg msgs[kTouchMaxMsgs];
+                    const int nm = reasm.feed(buf, static_cast<size_t>(n), msgs, kTouchMaxMsgs);
+                    if (nm > 0 && !first_logged) {
+                        first_logged = true;
+                        std::printf("[BMW-TOUCH] First touch PDU received (%d bytes, %s)\n",
+                                    static_cast<int>(n),
+                                    (n == 112) ? "single-datagram 12-record frame" : "split-datagram frame");
+                    }
+
+                    for (int mi = 0; mi < nm; ++mi) {
+                        if (have_msg && msgs[mi].seq0 == prev_seq0) continue;
+                        const bool contiguous = have_msg &&
+                                                msgs[mi].seq0 == static_cast<uint8_t>(prev_seq1 + 1U);
+                        have_msg  = true;
+                        prev_seq0 = msgs[mi].seq0;
+                        prev_seq1 = msgs[mi].seq1;
+
+                        TouchContact c[kTouchMaxContacts];
+                        int declared = 0;
+                        const int nc = parse_touch_stream(msgs[mi], c, kTouchMaxContacts, &declared);
+                        if (nc < 0 || is_non_touch_message(msgs[mi])) continue;
+
+                        last_frame = now;
+
+                        int  nx[kTouchMaxContacts], ny[kTouchMaxContacts], st[kTouchMaxContacts];
+                        bool seen[kTouchMaxContacts];
+                        for (int j = 0; j < kTouchMaxContacts; ++j) {
+                            st[j]   = 0;
+                            seen[j] = false;
+                            nx[j]   = cx[j];
+                            ny[j]   = cy[j];
+                        }
+                        for (int k = 0; k < nc; ++k) {
+                            const int id = c[k].id;
+                            seen[id] = true;
+                            st[id]   = c[k].state;
+                            nx[id]   = clamp_int(c[k].x, 0, max_x);
+                            ny[id]   = clamp_int(c[k].y, 0, max_y);
+                        }
+
+                        for (int k = 0; k < kTouchMaxContacts; ++k) {
+                            if (seen[k] && st[k] == 1 && active[k] && contiguous) {
+                                st[k] = 2;
+                            }
+                            if (seen[k] && st[k] != 2) {
+                                need_down[k] = false;
+                            }
+                        }
+                        for (int k = 0; k < kTouchMaxContacts && ne < 16; ++k) {
+                            if (active[k] && (!seen[k] || st[k] == 1)) {
+                                emit_finger_up(evs[ne++], active, cx, cy, kTouchMaxContacts, k, cx[k], cy[k]);
+                                if (!seen[k]) need_down[k] = true;
+                            }
+                        }
+                        for (int k = 0; k < kTouchMaxContacts && ne < 16; ++k) {
+                            if (seen[k] && st[k] == 2 && !active[k] && need_down[k] && contiguous) {
+                                continue;
+                            }
+                            if (seen[k] && (st[k] == 1 || (st[k] == 2 && !active[k]))) {
+                                int before = 0;
+                                for (int j = 0; j < kTouchMaxContacts; ++j) {
+                                    if (active[j]) ++before;
+                                }
+                                active[k]    = true;
+                                need_down[k] = false;
+                                cx[k]        = nx[k];
+                                cy[k]        = ny[k];
+                                TouchEventOut& e = evs[ne++];
+                                fill_active_pointers(e, active, cx, cy, kTouchMaxContacts, k);
+                                e.action = (before == 0) ? 0 : 5;
+                            }
+                        }
+                        bool moved = false;
+                        for (int k = 0; k < kTouchMaxContacts; ++k) {
+                            if (seen[k] && st[k] == 2 && active[k] && (nx[k] != cx[k] || ny[k] != cy[k])) {
+                                cx[k] = nx[k];
+                                cy[k] = ny[k];
+                                moved = true;
+                            }
+                        }
+                        if (moved && ne < 16) {
+                            TouchEventOut& e = evs[ne++];
+                            fill_active_pointers(e, active, cx, cy, kTouchMaxContacts, -1);
+                            e.action = 2;
+                        }
+                        for (int k = 0; k < kTouchMaxContacts && ne < 16; ++k) {
+                            if (seen[k] && st[k] == 3 && active[k]) {
+                                emit_finger_up(evs[ne++], active, cx, cy, kTouchMaxContacts, k, nx[k], ny[k]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < ne; ++i) {
+                dispatch_touch_event(evs[i]);
+            }
+        }
+
+        if (sock >= 0) {
+            ::close(sock);
+        }
+    }
+
+    // ---- Colibry DSI MOST Observer (0xE5 iDrive Knob + 0x15 MFL Steering Wheel) ----
+    bool dsi_send_request(uint32_t req_id, const std::vector<uint8_t>& payload) {
+        if (!dsi_cli || !dsi_attached || !g_dsi_syms.loaded) return false;
+        pthread_mutex_lock(&dsi_send_mu);
+        uint64_t stream_storage[(0xBC + 64) / 8 + 1];
+        char* stream = reinterpret_cast<char*>(stream_storage);
+        std::memset(stream_storage, 0, sizeof(stream_storage));
+        void* chan  = dsi_cli + 0x130;
+        void* tcp   = dsi_cli + 0x138;
+        int ipc_fd  = *reinterpret_cast<int*>(dsi_cli + 0x140);
+        g_dsi_syms.stream_ctor(stream, chan, tcp, ipc_fd, 0x100U, 7U, req_id,
+                               dsi_cli + 0x110, dsi_cli + 0x118, 0);
+        if (!payload.empty()) {
+            g_dsi_syms.stream_write(stream, payload.data(), static_cast<unsigned>(payload.size()));
+        }
+        int rc = g_dsi_syms.stream_send(stream, -1);
+        g_dsi_syms.stream_dtor(stream);
+        pthread_mutex_unlock(&dsi_send_mu);
+        return rc == 0;
+    }
+
+    void dsi_set_notification(uint32_t attr) {
+        if (!dsi_cli || !dsi_attached || !g_dsi_syms.loaded) return;
+        pthread_mutex_lock(&dsi_send_mu);
+        g_dsi_syms.set_notif(dsi_cli, attr);
+        pthread_mutex_unlock(&dsi_send_mu);
+    }
+
+    static void* dsi_thread_entry(void* arg) {
+        Impl* self = static_cast<Impl*>(arg);
+        if (self->dsi_conn && g_dsi_syms.conn_start) {
+            g_dsi_syms.conn_start(self->dsi_conn);
+        }
+        return nullptr;
+    }
+
+    static void on_dsi_attached_tramp(void* /*cli*/) {
+        Impl* self = s_active_instance;
+        if (!self) return;
+        self->dsi_attached = true;
+        self->most_stage   = 1;
+        self->reset_decoder_state();
+        std::printf("[BMW-MOST] Attached to MOSTSubSystem.DSYSMOSTServer 4.5 (observe-only)\n");
+        std::vector<uint8_t> reg_name;
+        put_dsi_string(reg_name, "NbtCarlink");
+        self->dsi_send_request(kReqRegisterClient, reg_name);
+        for (size_t i = 0; i < sizeof(kClientSubscriptions) / sizeof(kClientSubscriptions[0]); ++i) {
+            self->dsi_set_notification(kClientSubscriptions[i]);
+        }
+    }
+
+    static void on_dsi_detached_tramp(void* /*cli*/) {
+        Impl* self = s_active_instance;
+        if (!self) return;
+        self->dsi_attached = false;
+        self->most_stage   = 0;
+        self->reset_decoder_state();
+        std::printf("[BMW-MOST] Detached from DSYSMOSTServer\n");
+    }
+
+    static void on_dsi_data_tramp(void* /*cli*/, void* istream) {
+        Impl* self = s_active_instance;
+        if (!self || !istream || !self->running) return;
+        const char* s     = static_cast<const char*>(istream);
+        uint32_t id       = *reinterpret_cast<const uint32_t*>(s + 0x48);
+        const uint8_t* pl = *reinterpret_cast<const uint8_t* const*>(s + 0x10);
+        uint32_t len      = *reinterpret_cast<const uint32_t*>(s + 0x08);
+        self->handle_most_dsi_data(id, pl, len);
+    }
+
+    void handle_most_dsi_data(uint32_t id, const uint8_t* p, uint32_t len) {
+        if (id == kInfoClientResponse && p && len >= 6) {
+            uint32_t client_id = rd_le32(p);
+            uint16_t dev_id    = rd_le16(p + 4);
+            std::printf("[BMW-MOST] Registered clientId=%u deviceId=0x%04X\n", client_id, dev_id);
+            if (client_id == 0xffffffffU || most_stage >= 2) return;
+            most_stage = 2;
+            dsi_set_notification(kAttrCommState);
+
+            // Subscribe strictly to iDrive front controllers (0xE5xx) + steering wheel MFL (0x1502)
+            static const uint16_t kDevKeys[] = {
+                0xE510U, 0xE503U, 0xE505U, 0xE512U, 0xE514U, 0xE501U, 0xE502U, 0x1502U
+            };
+            std::vector<uint8_t> req;
+            put_le32(req, client_id);
+            put_le32(req, static_cast<uint32_t>(sizeof(kDevKeys) / sizeof(kDevKeys[0])));
+            for (size_t i = 0; i < sizeof(kDevKeys) / sizeof(kDevKeys[0]); ++i) {
+                put_le16(req, kDevKeys[i]);
+            }
+            while ((req.size() % 4U) != 0U) req.push_back(0);
+            dsi_send_request(kReqRegisterDevCtrls, req);
+            std::printf("[BMW-MOST] Subscribed iDrive knob (0xE5) + steering wheel MFL (0x15) status events\n");
+            return;
+        }
+
+        if (id != kInfoMessage || !p || len < 32) return;
+        uint32_t var_tag = rd_le32(p + 4);
+        uint32_t var_val = rd_le32(p + 8);
+        if (var_tag == 2U && var_val >= 4U && var_val <= 9U) return; // Ignore kTxStatus
+
+        uint8_t  fblock  = p[16];
+        uint8_t  inst    = p[17];
+        uint16_t fkt     = rd_le16(p + 18);
+        uint8_t  op      = p[20];
+        uint32_t pay_len = rd_le32(p + 28);
+        if (pay_len > len - 32U) return;
+        const uint8_t* d = p + 32;
+
+        if (op != 0x0CU) return; // Only observe Status (0xC) messages
+
+        if (fblock == 0x15U && inst == 0x02U) {
+            handle_mfl_status(fkt, d, pay_len);
+        } else if (fblock == 0xE5U) {
+            handle_idrive_ccs_status(inst, fkt, d, pay_len);
+        }
+    }
+
+    void handle_mfl_status(uint16_t fkt, const uint8_t* d, size_t n) {
+        if (!d || n < 1) return;
+        if (fkt != 0x511U && fkt != 0xC07U) return;
+        const bool streaming = cbs.is_streaming && cbs.is_streaming();
+        uint8_t v = d[0];
+        if (v == 0x02U && !mfl_next_down) {
+            mfl_next_down = true;
+            if (streaming && cbs.on_hard_key) {
+                std::printf("[BMW-MFL] Steering wheel NEXT track (fkt=0x%03X)\n", fkt);
+                cbs.on_hard_key(AKEY_MEDIA_NEXT);
+            }
+        } else if (v == 0x01U && !mfl_prev_down) {
+            mfl_prev_down = true;
+            if (streaming && cbs.on_hard_key) {
+                std::printf("[BMW-MFL] Steering wheel PREV track (fkt=0x%03X)\n", fkt);
+                cbs.on_hard_key(AKEY_MEDIA_PREVIOUS);
+            }
+        } else if (v == 0x00U) {
+            mfl_next_down = false;
+            mfl_prev_down = false;
+        }
+    }
+
+    void on_rotary_detents(int delta) {
+        if (delta == 0) return;
+        const bool vis = cbs.is_overlay_visible && cbs.is_overlay_visible();
+        if (!vis) return;
+
+        const int mode = read_live_knob_mode(cfg.knob_mode);
+        if (mode == 1 && cbs.on_touch_action) {
+            const int pw = static_cast<int>(cfg.width > 0 ? cfg.width : 1280);
+            const int ph = static_cast<int>(cfg.height > 0 ? cfg.height : 480);
+            cursor_x += delta * 64;
+            while (cursor_x >= pw) { cursor_x -= pw; cursor_y = (cursor_y + 96) % ph; }
+            while (cursor_x < 0)   { cursor_x += pw; cursor_y = (cursor_y - 96 + ph) % ph; }
+            std::printf("[BMW-KNOB] Virtual cursor rotary (%+d) -> (%d,%d)\n", delta, cursor_x, cursor_y);
+            return;
+        }
+
+        if (!cbs.on_hard_key) return;
+        int steps = (delta > 0) ? delta : -delta;
+        if (steps > 4) steps = 4;
+        int key = (delta > 0) ? AKEY_DPAD_RIGHT : AKEY_DPAD_LEFT;
+        std::printf("[BMW-KNOB] Rotary %+d -> HardKey %d x%d\n", delta, key, steps);
+        for (int i = 0; i < steps; ++i) {
+            cbs.on_hard_key(key);
+        }
+    }
+
+    void on_tilt_press(int dpad_key) {
+        if (dpad_key <= 0) return;
+        const bool vis = cbs.is_overlay_visible && cbs.is_overlay_visible();
+        if (!vis) return;
+
+        const int mode = read_live_knob_mode(cfg.knob_mode);
+        if (mode == 1 && cbs.on_touch_action) {
+            const int pw = static_cast<int>(cfg.width > 0 ? cfg.width : 1280);
+            const int ph = static_cast<int>(cfg.height > 0 ? cfg.height : 480);
+            if (dpad_key == AKEY_DPAD_UP)    cursor_y = clamp_int(cursor_y - 72, 16, ph - 16);
+            if (dpad_key == AKEY_DPAD_DOWN)  cursor_y = clamp_int(cursor_y + 72, 16, ph - 16);
+            if (dpad_key == AKEY_DPAD_LEFT)  cursor_x = clamp_int(cursor_x - 96, 16, pw - 16);
+            if (dpad_key == AKEY_DPAD_RIGHT) cursor_x = clamp_int(cursor_x + 96, 16, pw - 16);
+            std::printf("[BMW-KNOB] Virtual cursor tilt (%d) -> (%d,%d)\n", dpad_key, cursor_x, cursor_y);
+            return;
+        }
+
+        if (cbs.on_hard_key) {
+            std::printf("[BMW-KNOB] Tilt -> HardKey %d\n", dpad_key);
+            cbs.on_hard_key(dpad_key);
+        }
+    }
+
+    void on_center_push() {
+        const bool vis = cbs.is_overlay_visible && cbs.is_overlay_visible();
+        if (!vis) return;
+
+        const int mode = read_live_knob_mode(cfg.knob_mode);
+        if (mode == 1 && cbs.on_touch_action) {
+            std::printf("[BMW-KNOB] Virtual cursor tap at (%d,%d)\n", cursor_x, cursor_y);
+            cbs.on_touch_action(0, cursor_x, cursor_y, -1, -1);
+            ::usleep(35000);
+            cbs.on_touch_action(1, cursor_x, cursor_y, -1, -1);
+            return;
+        }
+
+        if (cbs.on_hard_key) {
+            std::printf("[BMW-KNOB] Center PUSH -> DPAD_CENTER (23)\n");
+            cbs.on_hard_key(AKEY_DPAD_CENTER);
+        }
+    }
+
+    void on_console_slot_press(int slot) {
+        const bool vis = cbs.is_overlay_visible && cbs.is_overlay_visible();
+        if (!vis) return;
+
+        // Slots: 0=MENU, 1=BACK, 2=OPTIONS, 3=COM, 4=MEDIA, 5=NAV, 6=MAP
+        switch (slot) {
+            case 0: // MENU -> Exit CarLife+ overlay back to native BMW ID6 Main Menu (matches factory CarPlay)
+                std::printf("[BMW-KNOB] Console MENU pressed -> exiting fullscreen overlay to BMW ID6\n");
+                if (cbs.on_exit_to_idrive) cbs.on_exit_to_idrive();
+                break;
+            case 1: // BACK -> Navigate back inside OPPO Car+
+                std::printf("[BMW-KNOB] Console BACK pressed -> KEYCODE_BACK (4)\n");
+                if (cbs.on_hard_key) cbs.on_hard_key(AKEY_BACK);
+                break;
+            case 2: // OPTIONS -> Return to OPPO Car+ Home Dashboard
+                std::printf("[BMW-KNOB] Console OPTIONS pressed -> KEYCODE_HOME (3)\n");
+                if (cbs.on_hard_key) cbs.on_hard_key(AKEY_HOME);
+                break;
+            case 4: // MEDIA -> Play / Pause media inside OPPO Car+
+                std::printf("[BMW-KNOB] Console MEDIA pressed -> KEYCODE_MEDIA_PLAY_PAUSE (85)\n");
+                if (cbs.on_hard_key) cbs.on_hard_key(AKEY_MEDIA_PLAY_PAUSE);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void handle_idrive_ccs_status(uint8_t inst, uint16_t fkt, const uint8_t* d, size_t n) {
+        if (!d || n == 0) return;
+
+        // Protocol B: Older CCS controller (e.g. G30 ID6, inst == 0x01, fkt 0xC10 / 0xC20)
+        if ((fkt == 0xC10U || fkt == 0xC20U) && inst == 0x01U) {
+            if (fkt == 0xC10U && n >= 7) {
+                int pos = (static_cast<int>(d[3]) << 8) | d[4];
+                uint8_t clus = d[5], ovf = d[6];
+                if (d[2] == 0xFFU || clus != 0x1EU) {
+                    ccs_last_pos = -1;
+                    return;
+                }
+                if (ovf != 0 || ccs_last_pos < 0) {
+                    ccs_last_pos = pos;
+                    return;
+                }
+                int delta = static_cast<int>(static_cast<int16_t>(static_cast<uint16_t>(pos - ccs_last_pos)));
+                ccs_last_pos = pos;
+                if (delta != 0) on_rotary_detents(delta);
+            } else if (fkt == 0xC20U && n >= 7) {
+                if (d[2] == 0xFFU) return;
+                uint8_t st = d[3], dir = d[4], clus = d[5], sens = d[6];
+                if (st > 2U) return;
+                bool down = (st != 0U);
+                if (clus == 0x1EU && sens == 1U) {
+                    if (down != ccs_push_down) {
+                        ccs_push_down = down;
+                        if (down) on_center_push();
+                    }
+                } else if (clus == 0x1DU) {
+                    int tk = (down && dir) ? ccs_bitmask_to_dpad(dir) : 0;
+                    if (tk != ccs_tilt_key) {
+                        ccs_tilt_key = tk;
+                        if (tk > 0) on_tilt_press(tk);
+                    }
+                } else if (clus == 0x00U) {
+                    for (int b = 0; b < 7; ++b) {
+                        if (sens == (1U << b) && down != ccs_slot_down[b]) {
+                            ccs_slot_down[b] = down;
+                            if (down) on_console_slot_press(b);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Protocol A: CCS35up controller (F30/F35/F20/J29 ID5/ID6, fkt 0xC46 / 0xC47 / 0xC4F)
+        if (fkt != 0xC46U && fkt != 0xC47U && fkt != 0xC4FU) return;
+        if (ccs35_inst < 0) {
+            ccs35_inst = inst;
+            std::printf("[BMW-KNOB] Auto-latched iDrive CCS35up controller instance 0x%02X\n", inst);
+        } else if (static_cast<int>(inst) != ccs35_inst) {
+            return;
+        }
+
+        if (fkt == 0xC46U && n >= 5) {
+            int pos = (static_cast<int>(d[1]) << 8) | d[2];
+            if (last_pos >= 0 && pos != last_pos) {
+                int delta = static_cast<int>(static_cast<int16_t>(static_cast<uint16_t>(pos - last_pos)));
+                last_pos  = pos;
+                if (delta != 0) on_rotary_detents(delta);
+            } else {
+                last_pos = pos;
+            }
+
+            int tk = tilt_clock_to_dpad(d[4]);
+            if (tk != tilt_key) {
+                tilt_key = tk;
+                if (tk > 0) on_tilt_press(tk);
+            }
+
+            bool push = (d[3] != 0);
+            if (push != push_down) {
+                push_down = push;
+                if (push) on_center_push();
+            }
+        } else if ((fkt == 0xC47U || fkt == 0xC4FU) && n >= 1) {
+            for (size_t i = 0; i < n && i < 7U; ++i) {
+                bool p = (d[i] != 0);
+                if (p != slot_down[i]) {
+                    slot_down[i] = p;
+                    if (p) on_console_slot_press(static_cast<int>(i));
+                }
+            }
+        }
+    }
+
+    bool start_most_observer() {
+#ifdef __QNX_NBT_EVO__
+        std::string err;
+        if (!ensure_colibry_loaded(&err)) {
+            std::fprintf(stderr, "[BMW-MOST] Colibry DSI unavailable (%s); knob relies on RHMI IPC\n", err.c_str());
+            return false;
+        }
+        dsi_conn = std::calloc(1, 0x8c + 64);
+        dsi_cli  = static_cast<char*>(std::calloc(1, 0x14c + 64));
+        dsi_vtbl = static_cast<void**>(std::calloc(32, sizeof(void*)));
+        if (!dsi_conn || !dsi_cli || !dsi_vtbl) return false;
+
+        g_dsi_syms.conn_ctor(dsi_conn);
+        g_dsi_syms.cli_ctor(dsi_cli, "DSYSMOSTServer", "MOSTSubSystem", 4, 5);
+
+        std::memcpy(dsi_vtbl, static_cast<char*>(g_dsi_syms.vtable) + 8, 32 * sizeof(void*));
+        dsi_vtbl[3] = reinterpret_cast<void*>(&Impl::on_dsi_attached_tramp);
+        dsi_vtbl[4] = reinterpret_cast<void*>(&Impl::on_dsi_detached_tramp);
+        dsi_vtbl[7] = reinterpret_cast<void*>(&Impl::on_dsi_data_tramp);
+        *reinterpret_cast<void***>(dsi_cli) = dsi_vtbl;
+
+        s_active_instance = this;
+        int add_rc = g_dsi_syms.conn_add(dsi_conn, dsi_cli);
+
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_t tid;
+        bool ok = (pthread_create(&tid, &at, &Impl::dsi_thread_entry, this) == 0);
+        pthread_attr_destroy(&at);
+        std::printf("[BMW-MOST] Observer started (connAdd=%d, thread=%s)\n", add_rc, ok ? "OK" : "FAIL");
+        return ok;
+#else
+        return false;
+#endif
+    }
+};
+
+BmwInputManager::Impl* BmwInputManager::Impl::s_active_instance = nullptr;
+
+BmwInputManager::BmwInputManager(const DaemonConfig& cfg, bool has_touchscreen, const BmwInputCallbacks& cbs)
+    : impl_(new Impl(cfg, has_touchscreen, cbs)) {}
+
+BmwInputManager::~BmwInputManager() {
+    stop();
+    delete impl_;
+}
+
+bool BmwInputManager::start() {
+    if (impl_->running) return true;
+    impl_->running = true;
+
+    // Always start the UDP 30567 listener (even on retrofitted touch CIDs where carplay.ini lacked touch_screen;
+    // it binds ONLY while CarLife+ surface 1283 is visible and stays idle at 0% CPU if no touch packets arrive!)
+    if (pthread_create(&impl_->touch_thread, nullptr, &Impl::touch_thread_entry, impl_) == 0) {
+        impl_->touch_thread_started = true;
+    }
+
+    impl_->start_most_observer();
+    return true;
+}
+
+void BmwInputManager::stop() {
+    if (!impl_->running) return;
+    impl_->running = false;
+    if (Impl::s_active_instance == impl_) {
+        Impl::s_active_instance = nullptr;
+    }
+    if (impl_->touch_thread_started) {
+        pthread_join(impl_->touch_thread, nullptr);
+        impl_->touch_thread_started = false;
+    }
+}
+
+bool BmwInputManager::probe_input(std::string* out_report) {
+    std::string dsi_err;
+    bool dsi_ok = ensure_colibry_loaded(&dsi_err);
+    int touch_sock = bind_touch_udp_port(kBmwTouchUdpPort);
+    bool touch_ok = (touch_sock >= 0);
+    if (touch_sock >= 0) ::close(touch_sock);
+
+    if (out_report) {
+        *out_report = std::string("UDP30567=") + (touch_ok ? "OK" : "FAIL") +
+                      " MOST_DSI=" + (dsi_ok ? "OK(libsys_dsi_colibry.cpp-ne.so.8)" : dsi_err);
+    }
+    return touch_ok && dsi_ok;
+}
+
+} // namespace carlink

@@ -53,6 +53,7 @@ static const uint32_t kRxEncryptedSeed     = 0x1006cU;
 static const uint32_t kRxMdEncryptReady    = 0x1006eU;
 
 static const uint32_t kMsgVideoChunk       = 0x20001U;
+static const uint32_t kMsgTouchAction      = 0x68001U;
 static const uint32_t kMsgTouchDown        = 0x68002U;
 static const uint32_t kMsgTouchUp          = 0x68003U;
 static const uint32_t kMsgTouchMove        = 0x68004U;
@@ -531,6 +532,11 @@ struct CarlifeHuServer::Impl {
     int                 video_crypto; // 0=unknown, 1=pkcs5, 2=plain, 3=nopad
     std::vector<uint8_t> aes_key;
     uint64_t            video_chunks;
+    uint32_t            panel_w;
+    uint32_t            panel_h;
+    volatile uint32_t   stream_w;
+    volatile uint32_t   stream_h;
+    uint64_t            touch_moves_logged;
 
 #ifdef CARLINK_USE_MBEDTLS
     mbedtls_entropy_context  entropy;
@@ -552,7 +558,12 @@ struct CarlifeHuServer::Impl {
           beacon_udp_fd(-1),
           cmd_encrypted(false),
           video_crypto(0),
-          video_chunks(0)
+          video_chunks(0),
+          panel_w(c.width > 0 ? c.width : 1280),
+          panel_h(c.height > 0 ? c.height : 480),
+          stream_w(c.width > 0 ? c.width : 1280),
+          stream_h(c.height > 0 ? c.height : 480),
+          touch_moves_logged(0)
 #ifdef CARLINK_USE_MBEDTLS
           , rsa_ready(false)
 #endif
@@ -727,6 +738,46 @@ struct CarlifeHuServer::Impl {
                     msg_id, desc, static_cast<unsigned>(wire.size()),
                     enc ? "AES" : "plain", ok ? "OK" : "FAIL");
         return ok;
+    }
+
+    // CarLife+ TOUCH channel (:9340/:19340) MUST be AES/ECB/PKCS5-encrypted when CONTENT_ENCRYPTION=1!
+    // Sending plaintext causes OPPO Car+ (com.oplus.ocar) to silently discard 100% of touch & hard-key frames.
+    bool send_touch_encrypted(uint32_t msg_id, const std::vector<uint8_t>& body, bool* out_enc = nullptr) {
+        std::vector<uint8_t> wire = body;
+        bool enc = false;
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&crypto_mu);
+        if (cmd_encrypted && !aes_key.empty() && !body.empty()) {
+            std::vector<uint8_t> c;
+            if (aes_ecb_pkcs5_encrypt(aes_key, body.data(), body.size(), c)) {
+                wire.swap(c);
+                enc = true;
+            }
+        }
+        pthread_mutex_unlock(&crypto_mu);
+#endif
+        if (out_enc) *out_enc = enc;
+        return send_frame(CL_CH_TOUCH, msg_id, wire.data(), wire.size());
+    }
+
+    int map_x_to_stream(int px) const {
+        uint32_t pw = panel_w > 0 ? panel_w : 1280;
+        uint32_t sw = stream_w > 0 ? stream_w : pw;
+        int64_t scaled = (static_cast<int64_t>(px) * static_cast<int64_t>(sw) + static_cast<int64_t>(pw / 2)) /
+                         static_cast<int64_t>(pw);
+        if (scaled < 0) scaled = 0;
+        if (scaled >= static_cast<int64_t>(sw)) scaled = static_cast<int64_t>(sw) - 1;
+        return static_cast<int>(scaled);
+    }
+
+    int map_y_to_stream(int py) const {
+        uint32_t ph = panel_h > 0 ? panel_h : 480;
+        uint32_t sh = stream_h > 0 ? stream_h : ph;
+        int64_t scaled = (static_cast<int64_t>(py) * static_cast<int64_t>(sh) + static_cast<int64_t>(ph / 2)) /
+                         static_cast<int64_t>(ph);
+        if (scaled < 0) scaled = 0;
+        if (scaled >= static_cast<int64_t>(sh)) scaled = static_cast<int64_t>(sh) - 1;
+        return static_cast<int>(scaled);
     }
 
     std::vector<uint8_t> cmd_decrypt_if_needed(const std::vector<uint8_t>& body) {
@@ -917,14 +968,16 @@ struct CarlifeHuServer::Impl {
         }
 
         case kRxMdEncryptReady: {
-            uint32_t w   = cfg.width > 0 ? cfg.width : 800;
-            uint32_t h   = cfg.height > 0 ? cfg.height : 480;
+            uint32_t w   = ((panel_w > 0 ? panel_w : 1280) / 2U) * 2U;
+            uint32_t h   = ((panel_h > 0 ? panel_h : 480) / 2U) * 2U;
             uint32_t fps = cfg.fps > 0 ? cfg.fps : 30;
+            stream_w = w;
+            stream_h = h;
             std::vector<uint8_t> fmt;
             pb_u32(fmt, 1, w);
             pb_u32(fmt, 2, h);
             pb_u32(fmt, 3, fps);
-            std::printf("[CARLIFE-CMD] Requesting BMW CID encode format %ux%u@%ufps\n", w, h, fps);
+            std::printf("[CARLIFE-CMD] Requesting BMW CID fullscreen encode format %ux%u@%ufps\n", w, h, fps);
             send_cmd_reply(kMsgVideoEncoderInit, fmt, "VIDEO_ENCODER_INIT");
             break;
         }
@@ -944,16 +997,26 @@ struct CarlifeHuServer::Impl {
                 else if (f == 2) rh = static_cast<uint32_t>(val);
                 else if (f == 3) rfps = static_cast<uint32_t>(val);
             }
-            std::printf("[CARLIFE-CMD] Peer VIDEO_INIT_DONE: %ux%u@%ufps\n", rw, rh, rfps);
+            std::printf("[CARLIFE-CMD] Peer VIDEO_INIT_DONE: %ux%u@%ufps (panel=%ux%u)\n",
+                        rw, rh, rfps, panel_w, panel_h);
+            if (rw >= 320 && rh >= 240 && rw <= 8192 && rh <= 8192) {
+                stream_w = rw;
+                stream_h = rh;
+                if (cbs.on_video_size_changed) {
+                    cbs.on_video_size_changed(rw, rh);
+                }
+            }
 
-            // 0x18009 VIDEO_ACK ignites OPPO Car+ H.264 encoder!
-            std::vector<uint8_t> empty;
-            send_cmd_reply(kMsgVideoAck, empty, "VIDEO_ACK");
+            // Prepare mm-renderer mdevpush + LayerManager surface 1283 BEFORE sending 0x18009 VIDEO_ACK
+            // so the very first IDR frame from OPPO Car+ lands directly onto the active hardware surface!
             handshake_done = true;
-            std::printf("[CARLIFE] *** Handshake complete! Waiting for OPPO Car+ H.264 video stream ***\n");
             if (cbs.on_state_changed) {
                 cbs.on_state_changed(STATE_STREAMING, "OPPO_CARLIFE_STREAMING");
             }
+
+            std::vector<uint8_t> empty;
+            send_cmd_reply(kMsgVideoAck, empty, "VIDEO_ACK");
+            std::printf("[CARLIFE] *** Handshake complete! Surface ready & VIDEO_ACK sent ***\n");
             break;
         }
 
@@ -1085,9 +1148,12 @@ struct CarlifeHuServer::Impl {
         video_crypto  = 0;
         aes_key.clear();
         pthread_mutex_unlock(&crypto_mu);
-        handshake_done = false;
-        video_chunks   = 0;
-        session_active = true;
+        handshake_done     = false;
+        video_chunks       = 0;
+        touch_moves_logged = 0;
+        stream_w           = panel_w;
+        stream_h           = panel_h;
+        session_active     = true;
 
         std::printf("[CARLIFE] === Session started (%s) ===\n", mode_label);
         if (cbs.on_state_changed) {
@@ -1330,24 +1396,61 @@ bool CarlifeHuServer::is_streaming() const {
     return impl_->session_active && impl_->handshake_done;
 }
 
+void CarlifeHuServer::set_stream_size(uint32_t w, uint32_t h) {
+    if (w >= 320 && h >= 240 && w <= 8192 && h <= 8192) {
+        impl_->stream_w = w;
+        impl_->stream_h = h;
+        std::printf("[CARLIFE-INPUT] Touch target stream size -> %ux%u (panel=%ux%u)\n",
+                    w, h, impl_->panel_w, impl_->panel_h);
+    }
+}
+
 bool CarlifeHuServer::send_hard_key(int android_keycode) {
     if (!impl_->session_active || android_keycode < 0) return false;
     std::vector<uint8_t> body;
     pb_u32(body, 1, static_cast<uint64_t>(android_keycode));
-    bool ok = impl_->send_frame(CL_CH_TOUCH, kMsgHardKey, body.data(), body.size());
-    std::printf("[CARLIFE-INPUT] HardKey code=%d -> %s\n", android_keycode, ok ? "OK" : "FAIL");
+    bool enc = false;
+    bool ok = impl_->send_touch_encrypted(kMsgHardKey, body, &enc);
+    std::printf("[CARLIFE-INPUT] HardKey code=%d (0x68008 %s) -> %s\n",
+                android_keycode, enc ? "AES" : "plain", ok ? "OK" : "FAIL");
     return ok;
 }
 
-bool CarlifeHuServer::send_touch(int action, int x, int y) {
+bool CarlifeHuServer::send_touch_action(int motion_action, int panel_x0, int panel_y0,
+                                        int panel_x1, int panel_y1) {
     if (!impl_->session_active) return false;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    uint32_t msg_id = (action == 0) ? kMsgTouchDown : ((action == 2) ? kMsgTouchUp : kMsgTouchMove);
+    int vx0 = impl_->map_x_to_stream(panel_x0);
+    int vy0 = impl_->map_y_to_stream(panel_y0);
     std::vector<uint8_t> body;
-    pb_u32(body, 1, static_cast<uint64_t>(x));
-    pb_u32(body, 2, static_cast<uint64_t>(y));
-    return impl_->send_frame(CL_CH_TOUCH, msg_id, body.data(), body.size());
+    pb_u32(body, 1, static_cast<uint64_t>(motion_action >= 0 ? motion_action : 0));
+    pb_u32(body, 2, static_cast<uint64_t>(vx0));
+    pb_u32(body, 3, static_cast<uint64_t>(vy0));
+    int vx1 = -1, vy1 = -1;
+    if (panel_x1 >= 0 && panel_y1 >= 0) {
+        vx1 = impl_->map_x_to_stream(panel_x1);
+        vy1 = impl_->map_y_to_stream(panel_y1);
+        pb_u32(body, 4, static_cast<uint64_t>(vx1));
+        pb_u32(body, 5, static_cast<uint64_t>(vy1));
+    }
+    bool enc = false;
+    bool ok = impl_->send_touch_encrypted(kMsgTouchAction, body, &enc);
+    if ((motion_action & 0xff) != 2) {
+        std::printf("[CARLIFE-INPUT] Touch action=0x%x panel=(%d,%d)->stream=(%d,%d)%s (%s) -> %s\n",
+                    static_cast<unsigned>(motion_action), panel_x0, panel_y0, vx0, vy0,
+                    (vx1 >= 0) ? " [2-finger]" : "",
+                    enc ? "AES" : "plain", ok ? "OK" : "FAIL");
+    } else if ((++impl_->touch_moves_logged % 30ULL) == 1ULL) {
+        std::printf("[CARLIFE-INPUT] Touch MOVE #%llu stream=(%d,%d) (%s) -> %s\n",
+                    static_cast<unsigned long long>(impl_->touch_moves_logged),
+                    vx0, vy0, enc ? "AES" : "plain", ok ? "OK" : "FAIL");
+    }
+    return ok;
+}
+
+bool CarlifeHuServer::send_touch(int action, int panel_x, int panel_y) {
+    // Map legacy 0=DOWN, 1=MOVE, 2=UP to Android MotionEvent 0=ACTION_DOWN, 2=ACTION_MOVE, 1=ACTION_UP
+    int motion_action = (action == 0) ? 0 : ((action == 2) ? 1 : 2);
+    return send_touch_action(motion_action, panel_x, panel_y, -1, -1);
 }
 
 bool CarlifeHuServer::self_test_crypto(std::string* out_report) {
