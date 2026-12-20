@@ -495,6 +495,9 @@ public:
         std::memcpy(vtbl_, static_cast<char*>(base_vt) + 8, 32 * sizeof(void*));
         vtbl_[3] = reinterpret_cast<void*>(&BmwVoiceScenario::on_attached_tramp);
         vtbl_[4] = reinterpret_cast<void*>(&BmwVoiceScenario::on_detached_tramp);
+        // Slot 7 = data callback. The base-class slot is NOT safe to inherit: the Response*AmxAudioScenario
+        // reply would dispatch into it and crash the daemon (black screen on every voice press).
+        vtbl_[7] = reinterpret_cast<void*>(&BmwVoiceScenario::on_data_tramp);
         *reinterpret_cast<void***>(cli_) = vtbl_;
 
         s_self_ = this;
@@ -556,6 +559,10 @@ private:
             s_self_->attached_ = true;
             std::printf("[BMW-VOICE] Attached to DSCPSpeechHandsfreeAudio (handsfreed)\n");
         }
+    }
+
+    static void on_data_tramp(void*, void*) {
+        // Responses are intentionally ignored (fire-and-forget scenario requests).
     }
 
     static void on_detached_tramp(void*) {
@@ -1191,10 +1198,14 @@ BmwAudioEngine::~BmwAudioEngine() {
     impl_ = nullptr;
 }
 
+static void vr_guard_boot_check();
+static int g_vr_disable_level = 0;
+
 bool BmwAudioEngine::init() {
     if (impl_->initialized) return true;
     impl_->audioconn_bin = find_audioconn_path();
-    impl_->voice_scenario.ensure_init();
+    vr_guard_boot_check();
+    if (g_vr_disable_level < 1) impl_->voice_scenario.ensure_init();
     impl_->initialized = true;
     std::printf("[BMW-AUDIO] Ready (audioconn=%s, target=/input_stereo_0 -> 0x1d0 Entertainment + -12dB TTS ducking)\n",
                 impl_->audioconn_bin ? impl_->audioconn_bin : "not-found");
@@ -1292,9 +1303,47 @@ void BmwAudioEngine::set_mic_callback(MicPcmCallback cb) {
     pthread_mutex_unlock(&impl_->mic_mu);
 }
 
+// Crash guard: a marker is written before the risky voice path and removed once it ends cleanly. If the
+// daemon (or the head unit) dies in between, the next start escalates a disable level so the car never
+// loops: level 1 = skip AudioMatrix scenario, level 2 = also skip roof-mic A2I uplink.
+static const char* const kVrGuardFile   = "/var/opt/carlink/vr_guard";
+static const char* const kVrDisableFile = "/var/opt/carlink/vr_disable";
+
+static void vr_guard_arm() {
+    FILE* f = std::fopen(kVrGuardFile, "w");
+    if (f) { std::fputs("1\n", f); std::fflush(f); ::fsync(::fileno(f)); std::fclose(f); }
+}
+static void vr_guard_clear() {
+    ::unlink(kVrGuardFile);
+}
+static void vr_guard_boot_check() {
+    int level = 0;
+    FILE* d = std::fopen(kVrDisableFile, "r");
+    if (d) { if (std::fscanf(d, "%d", &level) != 1) level = 0; std::fclose(d); }
+    if (::access(kVrGuardFile, F_OK) == 0) {
+        level = level < 2 ? level + 1 : 2;
+        FILE* w = std::fopen(kVrDisableFile, "w");
+        if (w) { std::fprintf(w, "%d\n", level); std::fflush(w); ::fsync(::fileno(w)); std::fclose(w); }
+        vr_guard_clear();
+        std::printf("[BMW-VR-GUARD] Previous voice session did not finish cleanly -> disable level %d\n", level);
+    }
+    g_vr_disable_level = level;
+    if (level > 0) {
+        std::printf("[BMW-VR-GUARD] Voice safe-mode level %d active (delete %s to retry full voice)\n",
+                    level, kVrDisableFile);
+    }
+}
+
 bool BmwAudioEngine::start_vr_mic_capture(const char* reason) {
     if (!impl_->initialized) init();
-    impl_->voice_scenario.activate(reason ? reason : "VR start");
+    if (g_vr_disable_level >= 2) {
+        std::printf("[BMW-MIC] VR uplink skipped (safe-mode level 2)\n");
+        return false;
+    }
+    vr_guard_arm();
+    if (g_vr_disable_level < 1) {
+        impl_->voice_scenario.activate(reason ? reason : "VR start");
+    }
     pthread_mutex_lock(&impl_->mic_mu);
     bool ok = impl_->ensure_persistent_mic_open_unlocked();
     if (ok) {
@@ -1319,6 +1368,7 @@ void BmwAudioEngine::stop_vr_mic_capture(const char* reason) {
     pthread_mutex_unlock(&impl_->mic_mu);
 
     impl_->voice_scenario.deactivate(reason ? reason : "VR stop");
+    vr_guard_clear();
     if (was_active) {
         std::printf("[BMW-MIC] VR microphone uplink STOPPED (%s, sent %llu chunks); refocusing 0x%x for voice reply\n",
                     reason ? reason : "VR", static_cast<unsigned long long>(chunks),

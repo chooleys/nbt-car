@@ -1013,7 +1013,10 @@ struct BmwInputManager::Impl {
             return;
         }
 
-        if (fkt != 0x511U && fkt != 0xC07U) return;
+        if (fkt != 0x511U && fkt != 0xC07U) {
+            handle_mfl_extra(fkt, d, n, visible, streaming);
+            return;
+        }
         if (v == 0x02U && !mfl_next_down) {
             mfl_next_down = true;
             if (streaming && cbs.on_hard_key) {
@@ -1029,6 +1032,48 @@ struct BmwInputManager::Impl {
         } else if (v == 0x00U) {
             mfl_next_down = false;
             mfl_prev_down = false;
+        }
+    }
+
+    // Steering-wheel thumb wheel (C30 rotate / C31 press) and dial/phone button -> CarLife+ keys.
+    // Every other MFL function is logged once per value change so unknown buttons can be mapped later.
+    void handle_mfl_extra(uint16_t fkt, const uint8_t* d, size_t n, bool visible, bool streaming) {
+        const uint8_t v = d[0];
+        if (fkt == 0x401U || fkt == 0x501U || fkt == 0x502U) return; // periodic noise
+        static uint16_t seen_fkt[24];
+        static uint8_t  seen_val[24];
+        static int      seen_n = 0;
+        int slot = -1;
+        for (int i = 0; i < seen_n; ++i) if (seen_fkt[i] == fkt) { slot = i; break; }
+        bool changed = false;
+        if (slot < 0 && seen_n < 24) { slot = seen_n++; seen_fkt[slot] = fkt; seen_val[slot] = v; changed = true; }
+        else if (slot >= 0 && seen_val[slot] != v) { seen_val[slot] = v; changed = true; }
+        if (changed) {
+            std::printf("[BMW-MFL] fkt=0x%03X len=%u data0=%02X\n", fkt, static_cast<unsigned>(n), v);
+        }
+        if (!changed) return;
+        if (!(visible || streaming) || !cbs.on_hard_key) return;
+
+        if (fkt == 0xC30U) {
+            // Thumb wheel: rest = 0x7F; below = scroll up, above = scroll down
+            if (v < 0x7FU) {
+                std::printf("[BMW-MFL] Thumb wheel UP -> DPAD_UP\n");
+                cbs.on_hard_key(AKEY_DPAD_UP);
+            } else if (v > 0x7FU) {
+                std::printf("[BMW-MFL] Thumb wheel DOWN -> DPAD_DOWN\n");
+                cbs.on_hard_key(AKEY_DPAD_DOWN);
+            }
+        } else if (fkt == 0xC31U) {
+            if (v != 0) {
+                std::printf("[BMW-MFL] Thumb wheel PRESS -> DPAD_CENTER\n");
+                cbs.on_hard_key(AKEY_DPAD_CENTER);
+            }
+        } else if (fkt == 0x513U || fkt == 0x514U || fkt == 0x515U || fkt == 0x516U) {
+            // Telephone / dial button candidates -> KEYCODE_CALL (5) once per press
+            if (v == 0x01U) {
+                std::printf("[BMW-MFL] Dial button (fkt=0x%03X) -> KEYCODE_CALL\n", fkt);
+                cbs.on_hard_key(5);
+            }
         }
     }
 
