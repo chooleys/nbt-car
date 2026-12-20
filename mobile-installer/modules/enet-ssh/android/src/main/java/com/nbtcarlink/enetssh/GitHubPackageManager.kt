@@ -20,7 +20,8 @@ object GitHubPackageManager {
 
   const val REPO_SLUG = "chooleys/nbt-car"
   private const val PACKAGES_DIR = "packages"
-  private const val USER_AGENT = "NBT-CarLink-Installer/0.8"
+  private const val USER_AGENT = "NBT-CarLink-Installer/0.9.2"
+  private val REVOKED_TAGS = setOf("v0.9.1")
 
   private fun packagesDir(ctx: Context): File {
     val dir = File(ctx.filesDir, PACKAGES_DIR)
@@ -44,7 +45,7 @@ object GitHubPackageManager {
       it.isFile && (it.name.endsWith(".tar.gz", true) || it.name.endsWith(".tgz", true))
     }?.sortedByDescending { it.lastModified() } ?: emptyList()
 
-    return files.map { file ->
+    return files.mapNotNull { file ->
       val metaFile = File(file.absolutePath + ".meta.json")
       val meta = if (metaFile.isFile) {
         try {
@@ -55,11 +56,19 @@ object GitHubPackageManager {
       } else {
         JSONObject()
       }
+      val tag = meta.optString("tagName", "本地包")
+      if (tag in REVOKED_TAGS || file.name.startsWith("v0.9.1__")) {
+        try {
+          if (metaFile.exists()) metaFile.delete()
+          file.delete()
+        } catch (_: Throwable) {}
+        return@mapNotNull null
+      }
       mapOf(
         "localPath" to file.absolutePath,
         "fileName" to file.name,
         "assetName" to meta.optString("assetName", file.name),
-        "tagName" to meta.optString("tagName", "本地包"),
+        "tagName" to tag,
         "releaseName" to meta.optString("releaseName", ""),
         "size" to file.length(),
         "sha256" to meta.optString("sha256", ""),
@@ -112,6 +121,7 @@ object GitHubPackageManager {
         val rel = arr.getJSONObject(i)
         if (rel.optBoolean("draft", false)) continue
         val tagName = rel.optString("tag_name", "")
+        if (tagName in REVOKED_TAGS) continue
         val relName = rel.optString("name", "").ifBlank { tagName }
         val publishedAt = rel.optString("published_at", "")
         val notes = rel.optString("body", "").take(400)

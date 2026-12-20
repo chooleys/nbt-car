@@ -80,7 +80,16 @@ ls -lh "${DIST_DIR}/opt/carlink/nbt-carlinkd"
 echo "=== VERIFY libNbtCarlink.so ==="
 file "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so"
 "${READELF_BIN}" -d "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so" | grep NEEDED || true
-"${NM_BIN}" -D --defined-only "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so" | grep pluginAppInfo
+if "${READELF_BIN}" -d "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so" | grep NEEDED | grep -E 'libstdc\+\+|libcpp'; then
+  echo "[FATAL] Forbidden C++ runtime DT_NEEDED detected in libNbtCarlink.so! Aborting build!"
+  exit 1
+fi
+"${NM_BIN}" -S -D --defined-only "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so" | grep '00000018 D pluginAppInfo'
+if "${NM_BIN}" -D -u "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so" | grep -E '_Unwind_|__aeabi_unwind|_Z'; then
+  echo "[FATAL] Forbidden C++ unwind / STL undefined symbols detected in libNbtCarlink.so! Aborting build!"
+  exit 1
+fi
+echo "[SAFETY GATE PASSED] Pure-C ABI + 24-byte pluginAppInfo + zero C++ runtime/unwind symbols in libNbtCarlink.so!"
 ls -lh "${DIST_DIR}/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so"
 
 tar -czf "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz" -C "${DIST_DIR}" .
@@ -93,7 +102,7 @@ mkdir -p "${APK_ASSETS_DIR}"
 cp "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz" "${APK_ASSETS_DIR}/nbt-carlink-qnx-armv7.tgz"
 cat > "${APK_ASSETS_DIR}/bundle-meta.json" <<EOF
 {
-  "version": "0.9.1-id6-universal",
+  "version": "0.9.2-id6-universal",
   "target": "qnx650-armv7le-hu-omap",
   "compiled": true,
   "mbedtls": "${ENABLE_MBEDTLS}",

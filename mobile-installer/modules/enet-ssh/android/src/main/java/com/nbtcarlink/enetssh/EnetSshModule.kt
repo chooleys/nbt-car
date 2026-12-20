@@ -372,7 +372,8 @@ class EnetSshModule : Module() {
             "sshHost" to null,
             "sshPort" to 22,
             "sshBanner" to "",
-            "sshInterface" to null
+            "sshInterface" to null,
+            "sshCandidates" to emptyList<Map<String, Any>>()
           )
         }
 
@@ -381,10 +382,8 @@ class EnetSshModule : Module() {
 
         val udpHosts = linkedSetOf<String>()
         val bmwGateways = linkedSetOf<String>()
-        var foundHost: String? = null
-        var foundPort = 22
-        var foundBanner = ""
-        var foundIface: String? = null
+        val allSshEndpoints = mutableListOf<SshEndpoint>()
+        val seenSshKeys = linkedSetOf<String>()
 
         val portsToCheck = linkedSetOf<Int>()
         if (preferredPort in 1..65535) portsToCheck.add(preferredPort)
@@ -394,7 +393,7 @@ class EnetSshModule : Module() {
         // Prioritize Ethernet routes first, then Wi-Fi (e.g. CarPlay AP 172.16.224.x)
         val scanOrder = ethRoutes + routes.filter { !it.isEthernet }
 
-        routeLoop@ for (route in scanOrder) {
+        for (route in scanOrder) {
           // Step A: Directed UDP 6811 BMW ZGW discovery on this route's broadcast + 169.254.255.255
           val bcastTargets = linkedSetOf<String>()
           computeDirectedBroadcast(route.localIp, route.prefixLength)?.let { bcastTargets.add(it) }
@@ -430,11 +429,11 @@ class EnetSshModule : Module() {
             for (p in portsToCheck) {
               val banner = probeSshBanner(route, h, p, timeoutMs = 600)
               if (banner != null) {
-                foundHost = h
-                foundPort = p
-                foundBanner = banner
-                foundIface = route.interfaceName
-                break@routeLoop
+                val key = "$h:$p"
+                if (seenSshKeys.add(key)) {
+                  allSshEndpoints.add(SshEndpoint(h, p, banner, route.interfaceName))
+                }
+                break
               }
             }
             if (probeTcpOpen(route, h, 6801, timeoutMs = 450)) {
@@ -443,33 +442,52 @@ class EnetSshModule : Module() {
           }
 
           // Step C: If this is an Ethernet /24 (or smaller) DHCP/tethering subnet (like 10.96.152.x/24),
-          // run a fast 32-thread parallel scan of .1..254 for port 22 (SSH) and port 6801 (BMW ZGW)!
+          // run a fast 32-thread parallel scan of ALL .1..254 hosts so BOTH hu-omap (e.g. .152) and
+          // hu-jacinto (e.g. .61) are discovered instead of stopping at the lowest IP!
           if (route.isEthernet && !route.localIpStr.startsWith("169.254.")) {
-            val scanRes = parallelScanSlash24(route, portsToCheck.toList())
+            val scanRes = parallelScanSlash24(route, portsToCheck.toList(), preferredHost.trim())
             bmwGateways.addAll(scanRes.gateways6801)
-            if (scanRes.sshHost != null) {
-              foundHost = scanRes.sshHost
-              foundPort = scanRes.sshPort
-              foundBanner = scanRes.sshBanner
-              foundIface = route.interfaceName
-              break@routeLoop
+            for (ep in scanRes.sshEndpoints) {
+              val key = "${ep.host}:${ep.port}"
+              if (seenSshKeys.add(key)) {
+                allSshEndpoints.add(ep)
+              }
             }
+            if (allSshEndpoints.isNotEmpty()) break
+          } else if (allSshEndpoints.isNotEmpty()) {
+            break
           }
         }
 
+        // Order candidates: preferredHost first, non-gateway IPs next, higher last octet first (hu-omap > hu-jacinto)
+        val sortedEndpoints = allSshEndpoints.sortedWith(
+          compareByDescending<SshEndpoint> { it.host == preferredHost.trim() }
+            .thenByDescending { it.host !in bmwGateways }
+            .thenByDescending { it.host.substringAfterLast('.', "0").toIntOrNull() ?: 0 }
+        )
+        val best = sortedEndpoints.firstOrNull()
+
         return@AsyncFunction mapOf(
           "ethernetConnected" to ethRoutes.isNotEmpty(),
-          "interfaceName" to (foundIface ?: primaryEth?.interfaceName ?: routes.first().interfaceName),
+          "interfaceName" to (best?.interfaceName ?: primaryEth?.interfaceName ?: routes.first().interfaceName),
           "ipv4Addresses" to ethRoutes.map { it.cidr },
           "routes" to routeSummaries,
           "isLinkLocalSubnet" to isLinkLocal,
           "discoveredHosts" to udpHosts.toList(),
           "bmwGatewayHosts" to bmwGateways.toList(),
-          "sshFound" to (foundHost != null),
-          "sshHost" to foundHost,
-          "sshPort" to foundPort,
-          "sshBanner" to foundBanner,
-          "sshInterface" to foundIface
+          "sshFound" to (best != null),
+          "sshHost" to best?.host,
+          "sshPort" to (best?.port ?: 22),
+          "sshBanner" to (best?.banner ?: ""),
+          "sshInterface" to best?.interfaceName,
+          "sshCandidates" to sortedEndpoints.map {
+            mapOf(
+              "host" to it.host,
+              "port" to it.port,
+              "banner" to it.banner,
+              "interfaceName" to it.interfaceName
+            )
+          }
         )
       } catch (e: Exception) {
         throw CodedException("ERR_ENET_DISCOVER", e.message ?: "自动搜索车机失败", e)
@@ -737,37 +755,40 @@ class EnetSshModule : Module() {
     }
   }
 
+  private data class SshEndpoint(
+    val host: String,
+    val port: Int,
+    val banner: String,
+    val interfaceName: String
+  )
+
   private data class SubnetScanResult(
-    val sshHost: String?,
-    val sshPort: Int,
-    val sshBanner: String,
+    val sshEndpoints: List<SshEndpoint>,
     val gateways6801: List<String>
   )
 
-  private fun parallelScanSlash24(route: RouteCandidate, sshPorts: List<Int>): SubnetScanResult {
+  private fun parallelScanSlash24(
+    route: RouteCandidate,
+    sshPorts: List<Int>,
+    preferredHost: String
+  ): SubnetScanResult {
     val octets = route.localIp.address
     val prefix = "${octets[0].toInt() and 0xFF}.${octets[1].toInt() and 0xFF}.${octets[2].toInt() and 0xFF}"
     val selfLast = octets[3].toInt() and 0xFF
 
-    val foundSshHost = AtomicReference<String?>(null)
-    val foundSshPort = AtomicReference(22)
-    val foundSshBanner = AtomicReference("")
+    val foundEndpoints = Collections.synchronizedList(mutableListOf<SshEndpoint>())
     val gateways = Collections.synchronizedList(mutableListOf<String>())
 
     val pool = Executors.newFixedThreadPool(32)
     try {
       val futures = (1..254).filter { it != selfLast }.map { last ->
         pool.submit {
-          if (foundSshHost.get() != null) return@submit
           val ip = "$prefix.$last"
           for (p in sshPorts) {
             val banner = probeSshBanner(route, ip, p, timeoutMs = 280)
             if (banner != null) {
-              if (foundSshHost.compareAndSet(null, ip)) {
-                foundSshPort.set(p)
-                foundSshBanner.set(banner)
-              }
-              return@submit
+              foundEndpoints.add(SshEndpoint(ip, p, banner, route.interfaceName))
+              break
             }
           }
           if (probeTcpOpen(route, ip, 6801, timeoutMs = 220)) {
@@ -785,10 +806,15 @@ class EnetSshModule : Module() {
       pool.shutdownNow()
     }
 
+    val gwSet = gateways.toSet()
+    val sorted = foundEndpoints.sortedWith(
+      compareByDescending<SshEndpoint> { it.host == preferredHost }
+        .thenByDescending { it.host !in gwSet }
+        .thenByDescending { it.host.substringAfterLast('.', "0").toIntOrNull() ?: 0 }
+    )
+
     return SubnetScanResult(
-      sshHost = foundSshHost.get(),
-      sshPort = foundSshPort.get(),
-      sshBanner = foundSshBanner.get(),
+      sshEndpoints = sorted,
       gateways6801 = gateways.distinct()
     )
   }
