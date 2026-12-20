@@ -24,6 +24,7 @@ namespace carlink {
 namespace media {
 
 namespace {
+
 // Runtime-loaded QNX mm-renderer & libstrm ABI (matches BMW NBT EVO CarPlay / NBT-AAD)
 typedef void* (*fn_mmr_connect_t)(const char*);
 typedef void  (*fn_mmr_disconnect_t)(void*);
@@ -43,6 +44,42 @@ typedef const void* (*fn_mmr_error_info_t)(void*);
 
 typedef void* (*fn_strm_dict_new_t)(void);
 typedef void* (*fn_strm_dict_set_t)(void*, const char*, const char*);
+
+// Runtime-loaded QNX Screen API (exact BMW NBT EVO libscreen.so property IDs verified on hu-omap)
+enum {
+    kScreenAppContext      = 0,
+    kScreenAppWindow       = 0,
+    kScreenPropDisplay     = 11,
+    kScreenPropFormat      = 14,
+    kScreenPropIdString    = 20,
+    kScreenPropPosition    = 35,
+    kScreenPropRenderBufs  = 37,
+    kScreenPropSourceSize  = 40,
+    kScreenPropVisible     = 43,
+    kScreenPropUsage       = 48,
+    kScreenPropZorder      = 54,
+    kScreenPropDispCount   = 59,
+    kScreenPropDisplays    = 60,
+    kScreenFormatRgba8888  = 8,
+    kScreenUsageVideo      = (1 << 3),
+    kScreenZorderActive    = 2000,
+    kScreenZorderHidden    = -1000
+};
+
+typedef int (*fn_screen_create_context_t)(void**, int);
+typedef int (*fn_screen_destroy_context_t)(void*);
+typedef int (*fn_screen_create_window_type_t)(void**, void*, int);
+typedef int (*fn_screen_destroy_window_t)(void*);
+typedef int (*fn_screen_create_window_group_t)(void*, const char*);
+typedef int (*fn_screen_create_window_buffers_t)(void*, int);
+typedef int (*fn_screen_get_context_property_iv_t)(void*, int, int*);
+typedef int (*fn_screen_get_context_property_pv_t)(void*, int, void**);
+typedef int (*fn_screen_set_window_property_iv_t)(void*, int, const int*);
+typedef int (*fn_screen_set_window_property_cv_t)(void*, int, int, const char*);
+typedef int (*fn_screen_set_window_property_pv_t)(void*, int, void**);
+typedef int (*fn_screen_get_window_property_pv_t)(void*, int, void**);
+typedef int (*fn_screen_fill_t)(void*, void*, const int*);
+typedef int (*fn_screen_post_window_t)(void*, void*, int, const int*, int);
 
 struct MdevHeader {
     uint32_t rsvd0, rsvd1, rsvd2, rsvd3;
@@ -67,6 +104,30 @@ void write_overlay_shmem(bool visible) {
         std::fputs(visible ? "STREAMING\n" : "HIDDEN\n", fp);
         std::fclose(fp);
     }
+}
+
+bool parse_xy_pair(const char* line, int* out_x, int* out_y) {
+    if (!line) return false;
+    const char* xp = std::strstr(line, "x=");
+    const char* yp = xp ? std::strstr(xp, "y=") : nullptr;
+    if (!xp || !yp) return false;
+    if (out_x) *out_x = std::atoi(xp + 2);
+    if (out_y) *out_y = std::atoi(yp + 2);
+    return true;
+}
+
+bool parse_region_quad(const char* line, int* out_x, int* out_y, int* out_w, int* out_h) {
+    if (!line) return false;
+    const char* xp = std::strstr(line, "x=");
+    const char* yp = xp ? std::strstr(xp, "y=") : nullptr;
+    const char* wp = yp ? std::strstr(yp, "w=") : nullptr;
+    const char* hp = wp ? std::strstr(wp, "h=") : nullptr;
+    if (!xp || !yp || !wp || !hp) return false;
+    if (out_x) *out_x = std::atoi(xp + 2);
+    if (out_y) *out_y = std::atoi(yp + 2);
+    if (out_w) *out_w = std::atoi(wp + 2);
+    if (out_h) *out_h = std::atoi(hp + 2);
+    return true;
 }
 
 bool is_high_profile(uint32_t p) {
@@ -146,7 +207,7 @@ static const char* const kMmrExePath    = "/opt/conn/bin/carplay/mm-renderer";
 static const char* const kMmrMarkerFile = "/dev/shmem/nbt-carlink-mmr.pid";
 
 bool is_mmr_process_running() {
-    FILE* p = ::popen("pidin -F '%a %A' 2>/dev/null", "r");
+    FILE* p = ::popen("unset LD_PRELOAD; pidin -F '%a %A' 2>/dev/null", "r");
     if (!p) return false;
     char line[512];
     bool found = false;
@@ -335,11 +396,20 @@ struct MmrVideoSink::Impl {
     pthread_mutex_t mu;
     void* dl_handle;
     void* strm_handle;
+    void* screen_handle;
     void* conn;
     void* ctxt;
     int   video_out_id;
     int   video_in_id;
     int   mdev_fd;
+
+    // QNX Screen parent window ("1283") + window group ("clvideogrp<pid>")
+    void*       screen_ctx;
+    void*       screen_win;
+    void*       screen_buf;
+    uint32_t    win_w;
+    uint32_t    win_h;
+    std::string grp_name;
 
     fn_mmr_connect_t            mmr_connect;
     fn_mmr_disconnect_t         mmr_disconnect;
@@ -359,17 +429,38 @@ struct MmrVideoSink::Impl {
     fn_strm_dict_new_t          strm_dict_new;
     fn_strm_dict_set_t          strm_dict_set;
 
+    fn_screen_create_context_t          scr_create_ctx;
+    fn_screen_destroy_context_t         scr_destroy_ctx;
+    fn_screen_create_window_type_t      scr_create_win;
+    fn_screen_destroy_window_t          scr_destroy_win;
+    fn_screen_create_window_group_t     scr_create_grp;
+    fn_screen_create_window_buffers_t   scr_create_bufs;
+    fn_screen_get_context_property_iv_t scr_get_ctx_iv;
+    fn_screen_get_context_property_pv_t scr_get_ctx_pv;
+    fn_screen_set_window_property_iv_t  scr_set_win_iv;
+    fn_screen_set_window_property_cv_t  scr_set_win_cv;
+    fn_screen_set_window_property_pv_t  scr_set_win_pv;
+    fn_screen_get_window_property_pv_t  scr_get_win_pv;
+    fn_screen_fill_t                    scr_fill;
+    fn_screen_post_window_t             scr_post_win;
+
     std::string loaded_mmr_path;
     std::string loaded_strm_path;
 
     Impl()
         : dl_handle(nullptr),
           strm_handle(nullptr),
+          screen_handle(nullptr),
           conn(nullptr),
           ctxt(nullptr),
           video_out_id(-1),
           video_in_id(-1),
           mdev_fd(-1),
+          screen_ctx(nullptr),
+          screen_win(nullptr),
+          screen_buf(nullptr),
+          win_w(0),
+          win_h(0),
           mmr_connect(nullptr),
           mmr_disconnect(nullptr),
           mmr_context_create(nullptr),
@@ -386,12 +477,177 @@ struct MmrVideoSink::Impl {
           mmr_stop(nullptr),
           mmr_error_info(nullptr),
           strm_dict_new(nullptr),
-          strm_dict_set(nullptr) {
+          strm_dict_set(nullptr),
+          scr_create_ctx(nullptr),
+          scr_destroy_ctx(nullptr),
+          scr_create_win(nullptr),
+          scr_destroy_win(nullptr),
+          scr_create_grp(nullptr),
+          scr_create_bufs(nullptr),
+          scr_get_ctx_iv(nullptr),
+          scr_get_ctx_pv(nullptr),
+          scr_set_win_iv(nullptr),
+          scr_set_win_cv(nullptr),
+          scr_set_win_pv(nullptr),
+          scr_get_win_pv(nullptr),
+          scr_fill(nullptr),
+          scr_post_win(nullptr) {
         pthread_mutex_init(&mu, nullptr);
     }
 
     ~Impl() {
+        destroy_screen_window();
         pthread_mutex_destroy(&mu);
+    }
+
+    bool load_screen_library() {
+        if (screen_handle) return true;
+        static const char* const kScreenPaths[] = {
+            "libscreen.so.1",
+            "libscreen.so",
+            "/usr/lib/libscreen.so.1",
+            "/lib/libscreen.so.1",
+            "/fs/sda0/usr/lib/libscreen.so.1"
+        };
+        for (size_t i = 0; i < sizeof(kScreenPaths) / sizeof(kScreenPaths[0]); ++i) {
+            screen_handle = ::dlopen(kScreenPaths[i], RTLD_NOW);
+            if (screen_handle) break;
+        }
+        if (!screen_handle) return false;
+
+        scr_create_ctx  = reinterpret_cast<fn_screen_create_context_t>(::dlsym(screen_handle, "screen_create_context"));
+        scr_destroy_ctx = reinterpret_cast<fn_screen_destroy_context_t>(::dlsym(screen_handle, "screen_destroy_context"));
+        scr_create_win  = reinterpret_cast<fn_screen_create_window_type_t>(::dlsym(screen_handle, "screen_create_window_type"));
+        scr_destroy_win = reinterpret_cast<fn_screen_destroy_window_t>(::dlsym(screen_handle, "screen_destroy_window"));
+        scr_create_grp  = reinterpret_cast<fn_screen_create_window_group_t>(::dlsym(screen_handle, "screen_create_window_group"));
+        scr_create_bufs = reinterpret_cast<fn_screen_create_window_buffers_t>(::dlsym(screen_handle, "screen_create_window_buffers"));
+        scr_get_ctx_iv  = reinterpret_cast<fn_screen_get_context_property_iv_t>(::dlsym(screen_handle, "screen_get_context_property_iv"));
+        scr_get_ctx_pv  = reinterpret_cast<fn_screen_get_context_property_pv_t>(::dlsym(screen_handle, "screen_get_context_property_pv"));
+        scr_set_win_iv  = reinterpret_cast<fn_screen_set_window_property_iv_t>(::dlsym(screen_handle, "screen_set_window_property_iv"));
+        scr_set_win_cv  = reinterpret_cast<fn_screen_set_window_property_cv_t>(::dlsym(screen_handle, "screen_set_window_property_cv"));
+        scr_set_win_pv  = reinterpret_cast<fn_screen_set_window_property_pv_t>(::dlsym(screen_handle, "screen_set_window_property_pv"));
+        scr_get_win_pv  = reinterpret_cast<fn_screen_get_window_property_pv_t>(::dlsym(screen_handle, "screen_get_window_property_pv"));
+        scr_fill        = reinterpret_cast<fn_screen_fill_t>(::dlsym(screen_handle, "screen_fill"));
+        scr_post_win    = reinterpret_cast<fn_screen_post_window_t>(::dlsym(screen_handle, "screen_post_window"));
+
+        if (!scr_create_ctx || !scr_destroy_ctx || !scr_create_win || !scr_destroy_win ||
+            !scr_create_grp || !scr_create_bufs || !scr_set_win_iv || !scr_set_win_cv ||
+            !scr_get_win_pv || !scr_fill || !scr_post_win) {
+            ::dlclose(screen_handle);
+            screen_handle = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool ensure_screen_window(uint32_t panel_w, uint32_t panel_h) {
+#ifdef __QNX_NBT_EVO__
+        if (screen_win && win_w == panel_w && win_h == panel_h) {
+            return true;
+        }
+        destroy_screen_window();
+        if (!load_screen_library()) {
+            std::printf("[MMR-SINK] libscreen.so unavailable; using top-level mm-renderer window\n");
+            return false;
+        }
+        if (scr_create_ctx(&screen_ctx, kScreenAppContext) != 0 || !screen_ctx) {
+            screen_ctx = nullptr;
+            return false;
+        }
+        if (scr_create_win(&screen_win, screen_ctx, kScreenAppWindow) != 0 || !screen_win) {
+            scr_destroy_ctx(screen_ctx);
+            screen_ctx = nullptr;
+            screen_win = nullptr;
+            return false;
+        }
+
+        // Bind window explicitly to Display 0 (prevents screen_writer errno=2 on headless attach)
+        if (scr_get_ctx_iv && scr_get_ctx_pv && scr_set_win_pv) {
+            int num_disp = 0;
+            if (scr_get_ctx_iv(screen_ctx, kScreenPropDispCount, &num_disp) == 0 && num_disp > 0 && num_disp <= 16) {
+                void* disps[16] = {};
+                if (scr_get_ctx_pv(screen_ctx, kScreenPropDisplays, disps) == 0 && disps[0]) {
+                    void* d0 = disps[0];
+                    scr_set_win_pv(screen_win, kScreenPropDisplay, &d0);
+                }
+            }
+        }
+
+        char grp[64];
+        std::snprintf(grp, sizeof(grp), "clvideogrp%d", static_cast<int>(::getpid()));
+        grp_name = grp;
+        scr_create_grp(screen_win, grp_name.c_str());
+
+        int usage = kScreenUsageVideo;
+        scr_set_win_iv(screen_win, kScreenPropUsage, &usage);
+
+        static const char* const kWinId = "1283";
+        scr_set_win_cv(screen_win, kScreenPropIdString, 4, kWinId);
+
+        int sz[2] = { static_cast<int>(panel_w), static_cast<int>(panel_h) };
+        scr_set_win_iv(screen_win, kScreenPropSourceSize, sz);
+        int pos[2] = { 0, 0 };
+        scr_set_win_iv(screen_win, kScreenPropPosition, pos);
+
+        int fmt = kScreenFormatRgba8888;
+        scr_set_win_iv(screen_win, kScreenPropFormat, &fmt);
+
+        if (scr_create_bufs(screen_win, 1) != 0) {
+            destroy_screen_window();
+            return false;
+        }
+        scr_get_win_pv(screen_win, kScreenPropRenderBufs, &screen_buf);
+        if (screen_buf) {
+            // Fill parent buffer with opaque black (matches factory CarPlay / NBT-AAD)
+            int fill_attribs[3] = { 0x0c, 0x01000000, 0 };
+            scr_fill(screen_ctx, screen_buf, fill_attribs);
+            int rect[4] = { 0, 0, 0, 0 };
+            scr_post_win(screen_win, screen_buf, 1, rect, 0);
+        }
+
+        int vis = 0;
+        int z   = kScreenZorderHidden;
+        scr_set_win_iv(screen_win, kScreenPropVisible, &vis);
+        scr_set_win_iv(screen_win, kScreenPropZorder, &z);
+
+        std::system("unset LD_PRELOAD; "
+                    "/opt/sys/bin/LayerManagerControl set surface 1283 visibility 0 2>/dev/null; "
+                    "/opt/sys/bin/LayerManagerControl set surface 1283 opacity 1.0 2>/dev/null; "
+                    "/opt/sys/bin/LayerManagerControl set surface 1283 zorder 2000 2>/dev/null");
+
+        win_w = panel_w;
+        win_h = panel_h;
+        std::printf("[MMR-SINK] Created QNX Screen parent window '1283' (%ux%u, group=%s, black-filled)\n",
+                    panel_w, panel_h, grp_name.c_str());
+        return true;
+#else
+        (void)panel_w;
+        (void)panel_h;
+        return false;
+#endif
+    }
+
+    void set_screen_window_visible(bool visible) {
+        if (!screen_win || !scr_set_win_iv) return;
+        int z   = visible ? kScreenZorderActive : kScreenZorderHidden;
+        int vis = visible ? 1 : 0;
+        scr_set_win_iv(screen_win, kScreenPropZorder, &z);
+        scr_set_win_iv(screen_win, kScreenPropVisible, &vis);
+    }
+
+    void destroy_screen_window() {
+        if (screen_win && scr_destroy_win) {
+            scr_destroy_win(screen_win);
+        }
+        if (screen_ctx && scr_destroy_ctx) {
+            scr_destroy_ctx(screen_ctx);
+        }
+        screen_win = nullptr;
+        screen_ctx = nullptr;
+        screen_buf = nullptr;
+        win_w      = 0;
+        win_h      = 0;
+        grp_name.clear();
     }
 
     bool load_library() {
@@ -519,10 +775,13 @@ struct MmrVideoSink::Impl {
 
     bool open_pipeline(uint32_t panel_w, uint32_t panel_h,
                        uint32_t stream_w, uint32_t stream_h,
-                       uint32_t fps, bool reclaim_carplay, std::string* err_out) {
+                       uint32_t fps, bool reclaim_carplay, bool create_win, std::string* err_out) {
         if (!load_library()) {
             if (err_out) *err_out = "libmmrndclient.so not available";
             return false;
+        }
+        if (create_win) {
+            ensure_screen_window(panel_w, panel_h);
         }
         if (!conn) {
             conn = connect_with_autolaunch(nullptr);
@@ -551,12 +810,18 @@ struct MmrVideoSink::Impl {
             if (d) mmr_context_parameters(ctxt, d);
         }
 
-        // Output: top-level BMW LayerManager surface "1283" stretched across FULL physical panel (e.g. 1280x480)
-        // Eliminates any uninitialized white Y=255 tail when carplay.ini had 800_480 split-screen!
+        // Output: attach to QNX Screen window "1283" in our parent window group (matching factory CarPlay & NBT-AAD)
+        // so screen_writer composites inside our black-filled 1280x480 parent window without NV12 padding borders!
         char out_url[256];
-        std::snprintf(out_url, sizeof(out_url),
-                      "screen:/any?winid=1283&nodstviewport=0&dstx=0&dsty=0&dstw=%u&dsth=%u",
-                      panel_w, panel_h);
+        if (!grp_name.empty()) {
+            std::snprintf(out_url, sizeof(out_url),
+                          "screen:/any?winid=1283&nodstviewport=0&dstx=0&dsty=0&dstw=%u&dsth=%u&wingrp=%s",
+                          panel_w, panel_h, grp_name.c_str());
+        } else {
+            std::snprintf(out_url, sizeof(out_url),
+                          "screen:/any?winid=1283&nodstviewport=0&dstx=0&dsty=0&dstw=%u&dsth=%u",
+                          panel_w, panel_h);
+        }
         video_out_id = mmr_output_attach(ctxt, out_url, "video");
         if (video_out_id < 0) {
             if (err_out) *err_out = std::string("mmr_output_attach failed: ") + out_url;
@@ -641,8 +906,9 @@ struct MmrVideoSink::Impl {
             return false;
         }
 #endif
-        std::printf("[MMR-SINK] IVA-HD hardware H.264 pipeline ACTIVE (ctx=%s out=%d in=%d mdev_fd=%d stream=%ux%u -> panel=%ux%u@%ufps surface=1283)\n",
-                    ctx_name, video_out_id, video_in_id, mdev_fd, stream_w, stream_h, panel_w, panel_h, fps);
+        std::printf("[MMR-SINK] IVA-HD hardware H.264 pipeline ACTIVE (ctx=%s out=%d in=%d mdev_fd=%d stream=%ux%u -> panel=%ux%u@%ufps surface=1283 grp=%s)\n",
+                    ctx_name, video_out_id, video_in_id, mdev_fd, stream_w, stream_h, panel_w, panel_h, fps,
+                    grp_name.empty() ? "none" : grp_name.c_str());
         return true;
     }
 
@@ -677,6 +943,11 @@ MmrVideoSink::MmrVideoSink()
       stream_width_(1280),
       stream_height_(480),
       fps_(30),
+      overlay_surface_(0),
+      src_crop_x_(0),
+      src_crop_y_(0),
+      src_crop_w_(1280),
+      src_crop_h_(480),
       submitted_frames_(0),
       impl_(new Impl()) {}
 
@@ -689,25 +960,43 @@ MmrVideoSink::~MmrVideoSink() {
 bool MmrVideoSink::init(uint32_t panel_width, uint32_t panel_height, uint32_t fps) {
     shutdown();
     pthread_mutex_lock(&impl_->mu);
-    width_               = panel_width > 0 ? panel_width : 1280;
-    height_              = panel_height > 0 ? panel_height : 480;
-    stream_width_        = width_;
-    stream_height_       = height_;
-    fps_                 = fps > 0 ? fps : 30;
+    width_                       = panel_width > 0 ? panel_width : 1280;
+    height_                      = panel_height > 0 ? panel_height : 480;
+    stream_width_                = width_;
+    stream_height_               = height_;
+    fps_                         = fps > 0 ? fps : 30;
+    src_crop_x_                  = 0;
+    src_crop_y_                  = 0;
+    src_crop_w_                  = width_;
+    src_crop_h_                  = height_;
     wait_for_idr_                = true;
     visible_                     = false;
     surface_verified_            = false;
     frames_skipped_while_hidden_ = false;
     mdev_handshake_done_         = false;
-    submitted_frames_    = 0;
-    initialized_         = true;
+    submitted_frames_            = 0;
+    initialized_                 = true;
     pthread_mutex_unlock(&impl_->mu);
 
     write_overlay_shmem(false);
     // Do NOT steal /dev/name/local/mdev at idle boot so factory CarPlay works until CarLife+ streams!
-    std::printf("[MMR-SINK] Ready (lazy IVA-HD mdevpush on surface 1283, panel=%ux%u@%ufps)\n",
+    std::printf("[MMR-SINK] Ready (lazy IVA-HD mdevpush + QNX Screen wingrp on surface 1283, panel=%ux%u@%ufps)\n",
                 width_, height_, fps_);
     return true;
+}
+
+void MmrVideoSink::set_overlay_surface(uint32_t surface_id) {
+    bool reapply = false;
+    pthread_mutex_lock(&impl_->mu);
+    if (overlay_surface_ != surface_id) {
+        overlay_surface_  = surface_id;
+        surface_verified_ = false;
+        reapply           = initialized_ && visible_;
+    }
+    pthread_mutex_unlock(&impl_->mu);
+    if (reapply) {
+        apply_layer_visibility(true);
+    }
 }
 
 void MmrVideoSink::set_stream_dimensions(uint32_t sw, uint32_t sh) {
@@ -719,8 +1008,9 @@ void MmrVideoSink::set_stream_dimensions(uint32_t sw, uint32_t sh) {
     }
     std::printf("[MMR-SINK] Stream geometry updated: %ux%u -> %ux%u (output panel=%ux%u)\n",
                 stream_width_, stream_height_, sw, sh, width_, height_);
-    stream_width_  = sw;
-    stream_height_ = sh;
+    stream_width_     = sw;
+    stream_height_    = sh;
+    surface_verified_ = false;
     if (mmr_ready_) {
         impl_->close_pipeline();
         mmr_ready_           = false;
@@ -742,12 +1032,16 @@ bool MmrVideoSink::ensure_mmr_connected() {
     }
 #ifdef CARLINK_USE_MMR
     std::string err;
-    if (!impl_->open_pipeline(width_, height_, stream_width_, stream_height_, fps_, true, &err)) {
+    if (!impl_->open_pipeline(width_, height_, stream_width_, stream_height_, fps_, true, true, &err)) {
         std::fprintf(stderr, "[MMR-SINK] open_pipeline failed: %s\n", err.c_str());
         pthread_mutex_unlock(&impl_->mu);
         return false;
     }
+    if (visible_) {
+        impl_->set_screen_window_visible(true);
+    }
     mmr_ready_           = true;
+    surface_verified_    = false;
     mdev_handshake_done_ = false;
     wait_for_idr_        = true;
     pthread_mutex_unlock(&impl_->mu);
@@ -761,18 +1055,23 @@ bool MmrVideoSink::ensure_mmr_connected() {
 
 void MmrVideoSink::release_session() {
     pthread_mutex_lock(&impl_->mu);
-    bool was_vis         = visible_;
+    bool was_vis                 = visible_;
     visible_                     = false;
     surface_verified_            = false;
     frames_skipped_while_hidden_ = false;
     mmr_ready_                   = false;
-    mdev_handshake_done_ = false;
-    wait_for_idr_        = true;
-    submitted_frames_    = 0;
-    stream_width_        = width_;
-    stream_height_       = height_;
+    mdev_handshake_done_         = false;
+    wait_for_idr_                = true;
+    submitted_frames_            = 0;
+    stream_width_                = width_;
+    stream_height_               = height_;
+    src_crop_x_                  = 0;
+    src_crop_y_                  = 0;
+    src_crop_w_                  = width_;
+    src_crop_h_                  = height_;
     cached_sps_pps_.clear();
     impl_->close_pipeline();
+    impl_->set_screen_window_visible(false);
     pthread_mutex_unlock(&impl_->mu);
 
     write_overlay_shmem(false);
@@ -785,6 +1084,7 @@ void MmrVideoSink::release_session() {
 void MmrVideoSink::shutdown() {
     release_session();
     pthread_mutex_lock(&impl_->mu);
+    impl_->destroy_screen_window();
     if (impl_->conn && impl_->mmr_disconnect) {
         impl_->mmr_disconnect(impl_->conn);
         impl_->conn = nullptr;
@@ -796,18 +1096,38 @@ void MmrVideoSink::shutdown() {
 void MmrVideoSink::apply_layer_visibility(bool visible) {
     write_overlay_shmem(visible);
 #ifdef __QNX_NBT_EVO__
+    pthread_mutex_lock(&impl_->mu);
+    impl_->set_screen_window_visible(visible);
+    const uint32_t pw   = width_;
+    const uint32_t ph   = height_;
+    const uint32_t ovl  = overlay_surface_;
+    const int      sx   = src_crop_x_;
+    const int      sy   = src_crop_y_;
+    const uint32_t sw   = src_crop_w_ > 0 ? src_crop_w_ : pw;
+    const uint32_t sh   = src_crop_h_ > 0 ? src_crop_h_ : ph;
+    pthread_mutex_unlock(&impl_->mu);
+
     const char* L = "/opt/sys/bin/LayerManagerControl";
-    char cmd[512];
+    char order[64];
+    if (ovl > 0) {
+        std::snprintf(order, sizeof(order), "%u,1283", ovl);
+    } else {
+        std::snprintf(order, sizeof(order), "1283");
+    }
+
+    char cmd[640];
     if (visible) {
         std::snprintf(cmd, sizeof(cmd),
-                      "%s set layer 0x80000000 render order 1283 2>/dev/null; "
-                      "%s set surface 1283 source region 0 0 %u %u 2>/dev/null; "
+                      "unset LD_PRELOAD; "
+                      "%s set layer 0x80000000 render order %s 2>/dev/null; "
+                      "%s set surface 1283 source region %d %d %u %u 2>/dev/null; "
                       "%s set surface 1283 destination region 0 0 %u %u 2>/dev/null; "
                       "%s set surface 256 visibility 0 2>/dev/null; "
                       "%s set surface 1283 visibility 1 2>/dev/null",
-                      L, L, width_, height_, L, width_, height_, L, L);
+                      L, order, L, sx, sy, sw, sh, L, pw, ph, L, L);
     } else {
         std::snprintf(cmd, sizeof(cmd),
+                      "unset LD_PRELOAD; "
                       "%s set layer 0x80000000 render order 0x100 2>/dev/null; "
                       "%s set surface 256 visibility 1 2>/dev/null; "
                       "%s set surface 1283 visibility 0 2>/dev/null",
@@ -824,10 +1144,10 @@ void MmrVideoSink::set_visible(bool visible) {
         pthread_mutex_unlock(&impl_->mu);
         return;
     }
-    visible_ = visible;
+    visible_          = visible;
     surface_verified_ = false;
     if (visible_ && frames_skipped_while_hidden_) {
-        wait_for_idr_ = true;
+        wait_for_idr_                = true;
         frames_skipped_while_hidden_ = false;
     }
     pthread_mutex_unlock(&impl_->mu);
@@ -839,31 +1159,39 @@ void MmrVideoSink::set_visible(bool visible) {
 
 void MmrVideoSink::on_timer_tick() {
     pthread_mutex_lock(&impl_->mu);
-    bool check = initialized_ && visible_ && !surface_verified_ && submitted_frames_ > 0;
-    uint32_t pw = width_;
-    uint32_t ph = height_;
+    bool check      = initialized_ && visible_ && (!surface_verified_ || submitted_frames_ < 90) && submitted_frames_ > 0;
+    uint32_t pw     = width_;
+    uint32_t ph     = height_;
+    uint32_t strm_w = stream_width_;
+    uint32_t strm_h = stream_height_;
     pthread_mutex_unlock(&impl_->mu);
     if (!check) return;
 
 #ifdef __QNX_NBT_EVO__
-    FILE* p = ::popen("/opt/sys/bin/LayerManagerControl get surface 1283 2>&1", "r");
+    FILE* p = ::popen("unset LD_PRELOAD; /opt/sys/bin/LayerManagerControl get surface 1283 2>&1", "r");
     if (!p) return;
     long long native_id = -1;
-    int dst_w = 0, dst_h = 0, vis = 0;
+    int orig_w = 0, orig_h = 0;
+    int src_x = 0, src_y = 0, src_w = 0, src_h = 0;
+    int dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0;
+    int vis = 0;
     char line[256];
     while (std::fgets(line, sizeof(line), p)) {
         const char* ns = std::strstr(line, "native surface:");
         if (ns) {
             native_id = std::strtoll(ns + 15, nullptr, 10);
         }
+        const char* os = std::strstr(line, "original size:");
+        if (os) {
+            parse_xy_pair(os, &orig_w, &orig_h);
+        }
+        const char* sr = std::strstr(line, "source region:");
+        if (sr) {
+            parse_region_quad(sr, &src_x, &src_y, &src_w, &src_h);
+        }
         const char* dr = std::strstr(line, "destination region:");
         if (dr) {
-            const char* wp = std::strstr(dr, "w=");
-            const char* hp = wp ? std::strstr(dr, "h=") : nullptr;
-            if (wp && hp) {
-                dst_w = std::atoi(wp + 2);
-                dst_h = std::atoi(hp + 2);
-            }
+            parse_region_quad(dr, &dst_x, &dst_y, &dst_w, &dst_h);
         }
         const char* vp = std::strstr(line, "visibility:");
         if (vp) {
@@ -873,21 +1201,79 @@ void MmrVideoSink::on_timer_tick() {
     ::pclose(p);
 
     if (native_id > 0 && native_id != 4294967295LL) {
-        if (dst_w == static_cast<int>(pw) && dst_h == static_cast<int>(ph) && vis != 0) {
+        // Compute exact active source crop for surface 1283:
+        //  - Case A: Bound to our 1280x480 RGBA8888 parent window (orig 1280x480) -> (0, 0, 1280, 480)
+        //  - Case B: Bound directly to TI OMAP5432 IVA-HD VIDDEC3 NV12 buffer with PADX=32, PADY=24
+        //            (e.g. orig 1344x528 or 1344x544 for 1280x480, or orig_w == strm_w+64) -> (32, 24, strm_w, strm_h)
+        //  - Case C: Unpadded non-panel stream size (orig == strm_w x strm_h) -> (0, 0, orig_w, orig_h)
+        int want_sx = 0;
+        int want_sy = 0;
+        uint32_t want_sw = pw;
+        uint32_t want_sh = ph;
+
+        const uint32_t aligned_strm_w = (strm_w + 15U) & ~15U;
+        const uint32_t aligned_strm_h = (strm_h + 15U) & ~15U;
+        const uint32_t aligned_pw     = (pw + 15U) & ~15U;
+        const uint32_t aligned_ph     = (ph + 15U) & ~15U;
+
+        if (orig_w >= static_cast<int>(aligned_strm_w + 64U) &&
+            orig_h >= static_cast<int>(aligned_strm_h + 48U)) {
+            want_sx = 32;
+            want_sy = 24;
+            want_sw = strm_w;
+            want_sh = strm_h;
+        } else if (orig_w >= static_cast<int>(aligned_pw + 64U) &&
+                   orig_h >= static_cast<int>(aligned_ph + 48U)) {
+            want_sx = 32;
+            want_sy = 24;
+            want_sw = pw;
+            want_sh = ph;
+        } else if (orig_w > 0 && orig_h > 0) {
+            want_sx = 0;
+            want_sy = 0;
+            want_sw = static_cast<uint32_t>(orig_w);
+            want_sh = static_cast<uint32_t>(orig_h);
+        }
+
+        // Allow optional manual fine-tune override via environment if ever needed
+        const char* env_cx = std::getenv("CARLINK_CROP_X");
+        const char* env_cy = std::getenv("CARLINK_CROP_Y");
+        if (env_cx && *env_cx) want_sx = std::atoi(env_cx);
+        if (env_cy && *env_cy) want_sy = std::atoi(env_cy);
+
+        pthread_mutex_lock(&impl_->mu);
+        src_crop_x_ = want_sx;
+        src_crop_y_ = want_sy;
+        src_crop_w_ = want_sw;
+        src_crop_h_ = want_sh;
+        pthread_mutex_unlock(&impl_->mu);
+
+        const bool geom_ok = (src_x == want_sx && src_y == want_sy &&
+                              src_w == static_cast<int>(want_sw) && src_h == static_cast<int>(want_sh) &&
+                              dst_x == 0 && dst_y == 0 &&
+                              dst_w == static_cast<int>(pw) && dst_h == static_cast<int>(ph) &&
+                              vis != 0);
+        if (geom_ok) {
             pthread_mutex_lock(&impl_->mu);
+            bool already = surface_verified_;
             surface_verified_ = true;
             pthread_mutex_unlock(&impl_->mu);
-            std::printf("[MMR-SINK] Verified LayerManager surface 1283 FULLSCREEN %ux%u (native=%lld)\n",
-                        pw, ph, native_id);
+            if (!already) {
+                std::printf("[MMR-SINK] Verified surface 1283 FULLSCREEN: orig=%dx%d src=(%d,%d %ux%u) -> dst=(0,0 %ux%u) native=%lld\n",
+                            orig_w, orig_h, want_sx, want_sy, want_sw, want_sh, pw, ph, native_id);
+            }
         } else {
             apply_layer_visibility(true);
-            std::printf("[MMR-SINK] Enforced LayerManager surface 1283 FULLSCREEN %ux%u (was %dx%d vis=%d)\n",
-                        pw, ph, dst_w, dst_h, vis);
+            std::printf("[MMR-SINK] Aligned surface 1283 FULLSCREEN: orig=%dx%d src=(%d,%d %dx%d -> %d,%d %ux%u) dst=(%d,%d %dx%d -> 0,0 %ux%u)\n",
+                        orig_w, orig_h, src_x, src_y, src_w, src_h, want_sx, want_sy, want_sw, want_sh,
+                        dst_x, dst_y, dst_w, dst_h, pw, ph);
         }
     }
 #else
     (void)pw;
     (void)ph;
+    (void)strm_w;
+    (void)strm_h;
     pthread_mutex_lock(&impl_->mu);
     surface_verified_ = true;
     pthread_mutex_unlock(&impl_->mu);
@@ -1062,9 +1448,10 @@ bool MmrVideoSink::submit_h264_frame(const AccessUnit& au) {
         new_sw > 0 && new_sh > 0) {
         std::printf("[MMR-SINK] H.264 SPS detected stream size %ux%u (output panel %ux%u)\n",
                     new_sw, new_sh, width_, height_);
-        stream_width_  = new_sw;
-        stream_height_ = new_sh;
-        sps_cb         = on_sps_size_changed_;
+        stream_width_     = new_sw;
+        stream_height_    = new_sh;
+        surface_verified_ = false;
+        sps_cb            = on_sps_size_changed_;
         if (mmr_ready_) {
             impl_->close_pipeline();
             mmr_ready_           = false;
@@ -1082,7 +1469,7 @@ bool MmrVideoSink::submit_h264_frame(const AccessUnit& au) {
         if (!ensure_mmr_connected()) return false;
     }
 
-    bool reapply_layer = false;
+    bool verify_now = false;
     pthread_mutex_lock(&impl_->mu);
     if (!initialized_) {
         pthread_mutex_unlock(&impl_->mu);
@@ -1134,10 +1521,10 @@ bool MmrVideoSink::submit_h264_frame(const AccessUnit& au) {
         ok = send_mdev_frame(impl_->mdev_fd, prepend_cfg, prepend_len, au.data.data(), au.data.size());
         if (ok) {
             submitted_frames_++;
-            // Re-assert LayerManager surface 1283 across full panel on early frames so first posts stay fullscreen on top!
+            // Run geometry inspection + alignment on early frames so IVA-HD 32x24 crop is applied immediately!
             if (submitted_frames_ == 1 || submitted_frames_ == 5 ||
                 submitted_frames_ == 15 || submitted_frames_ == 45) {
-                reapply_layer = true;
+                verify_now = true;
             }
         }
     }
@@ -1146,8 +1533,8 @@ bool MmrVideoSink::submit_h264_frame(const AccessUnit& au) {
 #endif
     pthread_mutex_unlock(&impl_->mu);
 
-    if (reapply_layer) {
-        apply_layer_visibility(true);
+    if (verify_now) {
+        on_timer_tick();
     }
     return ok;
 }
@@ -1172,6 +1559,7 @@ bool MmrVideoSink::probe_mmr(std::string* out_report) {
     if (out_report) {
         *out_report = "OK lib=" + probe.loaded_mmr_path +
                       " strm=" + (probe.loaded_strm_path.empty() ? "none" : probe.loaded_strm_path) +
+                      " screen=" + (probe.load_screen_library() ? "OK" : "none") +
                       " endpoint=" + endpoint;
     }
     return true;
@@ -1180,7 +1568,7 @@ bool MmrVideoSink::probe_mmr(std::string* out_report) {
 bool MmrVideoSink::probe_mdev(uint32_t width, uint32_t height, uint32_t fps, std::string* out_report) {
     Impl probe;
     std::string err;
-    bool ok = probe.open_pipeline(width, height, width, height, fps, true, &err);
+    bool ok = probe.open_pipeline(width, height, width, height, fps, true, false, &err);
     bool sync_ok = false;
 #ifdef __QNX_NBT_EVO__
     if (ok && probe.mdev_fd >= 0) {

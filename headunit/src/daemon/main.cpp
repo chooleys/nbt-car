@@ -1,4 +1,5 @@
 #include "ble_advertiser.hpp"
+#include "bmw_audio.hpp"
 #include "bmw_input.hpp"
 #include "carlife_hu.hpp"
 #include "carlink_ipc.hpp"
@@ -9,6 +10,7 @@
 #include "ucar_protocol.hpp"
 #include "usb_carlink.hpp"
 #include "video_renderer.hpp"
+#include "volume_osd.hpp"
 #include "wfd_rtsp.hpp"
 
 #include <csignal>
@@ -234,8 +236,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.2-id6-universal (QNX 6.5.0 armv7 | CarLife+1280x480+Touch30567+MOSTKnob+AESInput)\n");
+            std::printf("nbt-carlinkd 1.0.3-id6-universal (QNX 6.5.0 armv7 | Full1280x480NoBorder+A2IAudio0x1d0+VolOSD1285+MFLVoice)\n");
             return 0;
+        } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
+            std::string report;
+            bool ok = carlink::media::BmwAudioEngine::probe_audio(&report);
+            std::printf("AUDIO_PROBE=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
+            return ok ? 0 : 1;
         } else if (std::strcmp(argv[i], "--probe-input") == 0) {
             std::string report;
             bool ok = carlink::BmwInputManager::probe_input(&report);
@@ -285,7 +292,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.2-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.3-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -314,9 +321,24 @@ int main(int argc, char** argv) {
     bool hmi_foreground = false;
     carlink::SessionState session_state = carlink::STATE_IDLE;
 
-    // Primary universal ID6 hardware H.264 decoder via QNX mm-renderer + mdevpush:/dev/name/local/mdev
+    // Primary universal ID6 hardware H.264 decoder via QNX Screen wingrp + mm-renderer + mdevpush
     carlink::media::MmrVideoSink video_renderer;
     video_renderer.init(cfg.width, cfg.height, cfg.fps);
+
+    // Native BMW NBT EVO Entertainment Audio (A2I /input_stereo_0 + audioconn 0x1d0 + -12dB TTS ducking + Roof Mic)
+    carlink::media::BmwAudioEngine bmw_audio;
+    bmw_audio.init();
+
+    // Translucent BMW ID6 Volume Pill Overlay on dedicated LayerManager surface 1285
+    carlink::media::VolumeOsd volume_osd;
+    volume_osd.start(cfg.width, cfg.height, [&video_renderer](uint32_t surf_id) {
+        video_renderer.set_overlay_surface(surf_id);
+    });
+
+    auto set_projection_visible = [&video_renderer, &volume_osd](bool vis) {
+        volume_osd.set_overlay_shown(vis);
+        video_renderer.set_visible(vis);
+    };
 
     carlink::media::DemuxCallbacks demux_cbs;
     demux_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
@@ -374,19 +396,22 @@ int main(int argc, char** argv) {
 
     // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (Auto-Connect + Beacon :17239)
     carlink::protocol::CarlifeHuCallbacks carlife_cbs;
-    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &rvc_preempted, &hmi_foreground](
+    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &bmw_audio, &set_projection_visible, &rvc_preempted, &hmi_foreground](
                                        carlink::SessionState st, const std::string& info) {
         session_state = st;
         push_hmi_status(hmi_fd, st, info);
         if (st == carlink::STATE_STREAMING) {
-            // Auto-present fullscreen CarLife+ as soon as phone starts streaming (hands-free experience!)
+            // Auto-present fullscreen CarLife+ & activate BMW Entertainment 0x1d0 audio immediately!
             hmi_foreground = true;
+            bmw_audio.on_session_started();
             video_renderer.ensure_mmr_connected();
             if (!rvc_preempted) {
-                video_renderer.set_visible(true);
+                set_projection_visible(true);
             }
         } else if (st == carlink::STATE_IDLE) {
+            bmw_audio.on_session_ended();
             video_renderer.release_session();
+            set_projection_visible(false);
         }
     };
     carlife_cbs.on_video_size_changed = [&video_renderer](uint32_t sw, uint32_t sh) {
@@ -395,13 +420,41 @@ int main(int argc, char** argv) {
     carlife_cbs.on_video_frame = [&video_renderer](const carlink::media::AccessUnit& au) {
         video_renderer.submit_h264_frame(au);
     };
+    carlife_cbs.on_media_audio_init = [&bmw_audio](uint32_t rate, uint32_t ch, uint32_t bits) {
+        bmw_audio.configure_media(rate, ch, bits);
+    };
+    carlife_cbs.on_media_audio_stop = [&bmw_audio](bool pause_only) {
+        bmw_audio.stop_media(pause_only);
+    };
+    carlife_cbs.on_media_audio_pcm = [&bmw_audio](const uint8_t* pcm, size_t len) {
+        bmw_audio.feed_media_pcm(pcm, len);
+    };
+    carlife_cbs.on_tts_audio_init = [&bmw_audio](uint32_t rate, uint32_t ch, uint32_t bits) {
+        bmw_audio.configure_tts(rate, ch, bits);
+    };
+    carlife_cbs.on_tts_audio_stop = [&bmw_audio]() {
+        bmw_audio.stop_tts();
+    };
+    carlife_cbs.on_tts_audio_pcm = [&bmw_audio](const uint8_t* pcm, size_t len) {
+        bmw_audio.feed_tts_pcm(pcm, len);
+    };
+    carlife_cbs.on_vr_mic_request = [&bmw_audio](bool open) {
+        if (open) {
+            bmw_audio.start_vr_mic_capture("CarLife 0x10024 VR request");
+        } else {
+            bmw_audio.stop_vr_mic_capture("CarLife 0x10023 VR end");
+        }
+    };
     carlink::protocol::CarlifeHuServer carlife_hu(cfg, carlife_cbs);
+    bmw_audio.set_mic_callback([&carlife_hu](const uint8_t* pcm, size_t len) {
+        carlife_hu.send_vr_mic_pcm(pcm, len);
+    });
     video_renderer.set_sps_size_callback([&carlife_hu](uint32_t sw, uint32_t sh) {
         carlife_hu.set_stream_size(sw, sh);
     });
     carlife_hu.start();
 
-    // Start Native BMW ID5/ID6 Hardware Input Capture (UDP 30567 Multi-Touch + MOST 0xE5/0x15 iDrive Knob & MFL)
+    // Start Native BMW ID5/ID6 Hardware Input Capture (UDP 30567 Multi-Touch + MOST 0xE5/0x15/0x20)
     carlink::BmwInputCallbacks input_cbs;
     input_cbs.is_overlay_visible = [&video_renderer]() -> bool {
         return video_renderer.is_visible();
@@ -415,9 +468,15 @@ int main(int argc, char** argv) {
     input_cbs.on_hard_key = [&carlife_hu](int kc) {
         carlife_hu.send_hard_key(kc);
     };
-    input_cbs.on_exit_to_idrive = [&hmi_foreground, &video_renderer]() {
+    input_cbs.on_exit_to_idrive = [&hmi_foreground, &set_projection_visible]() {
         hmi_foreground = false;
-        video_renderer.set_visible(false);
+        set_projection_visible(false);
+    };
+    input_cbs.on_volume_changed = [&volume_osd](int pct) {
+        volume_osd.set_volume_percent(pct);
+    };
+    input_cbs.on_voice_button = [&carlife_hu, &video_renderer](bool /*is_long*/) {
+        carlife_hu.trigger_voice_assistant(video_renderer.is_visible());
     };
     carlink::BmwInputManager bmw_input(cfg, hu_prof.has_touchscreen, input_cbs);
     bmw_input.start();
@@ -427,23 +486,23 @@ int main(int argc, char** argv) {
     wfd_cbs.send_rtsp = [&rtsp_fd](const std::string& msg) -> bool {
         return send_all(rtsp_fd, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
     };
-    wfd_cbs.on_stream_play = [&hmi_fd, &session_state, &demuxer, &video_renderer, &rvc_preempted, &hmi_foreground](
+    wfd_cbs.on_stream_play = [&hmi_fd, &session_state, &demuxer, &set_projection_visible, &rvc_preempted, &hmi_foreground](
                                  const carlink::protocol::WfdMediaParams& p) {
         demuxer.reset();
         session_state = carlink::STATE_STREAMING;
         push_hmi_status(hmi_fd, session_state, "STREAMING");
         if (!rvc_preempted && hmi_foreground) {
-            video_renderer.set_visible(true);
+            set_projection_visible(true);
         }
         std::printf("[DAEMON] WFD PLAY active -> RTP UDP :%u (%ux%u@%ufps, UIBC=%s)\n",
                     p.rtp_udp_port, p.width, p.height, p.fps, p.uibc_enabled ? "ON" : "OFF");
     };
-    wfd_cbs.on_stream_pause = [&video_renderer]() {
-        video_renderer.set_visible(false);
+    wfd_cbs.on_stream_pause = [&set_projection_visible]() {
+        set_projection_visible(false);
         std::printf("[DAEMON] WFD stream paused\n");
     };
-    wfd_cbs.on_stream_teardown = [&hmi_fd, &session_state, &video_renderer, &demuxer]() {
-        video_renderer.set_visible(false);
+    wfd_cbs.on_stream_teardown = [&hmi_fd, &session_state, &set_projection_visible, &demuxer]() {
+        set_projection_visible(false);
         demuxer.reset();
         session_state = carlink::STATE_IDLE;
         push_hmi_status(hmi_fd, session_state, "TEARDOWN");
@@ -500,6 +559,8 @@ int main(int argc, char** argv) {
         ucar_session.on_timer_tick(now_s);
         usb_mgr.on_timer_tick(now_s);
         video_renderer.on_timer_tick();
+        bmw_audio.on_timer_tick();
+        bmw_input.on_timer_tick();
         if (ret == 0) continue;
 
         // High-priority media path: drain UDP RTP/MPEG-TS packet
@@ -628,16 +689,16 @@ int main(int argc, char** argv) {
                     case carlink::IPC_HMI_SHOW:
                         hmi_foreground = true;
                         if (!rvc_preempted && session_state == carlink::STATE_STREAMING) {
-                            video_renderer.set_visible(true);
+                            set_projection_visible(true);
                         }
                         break;
                     case carlink::IPC_HMI_HIDE:
                         hmi_foreground = false;
-                        video_renderer.set_visible(false);
+                        set_projection_visible(false);
                         break;
                     case carlink::IPC_HMI_RVC_PREEMPT:
                         rvc_preempted = true;
-                        video_renderer.set_visible(false); // Immediate safety yield!
+                        set_projection_visible(false); // Immediate safety yield!
                         ucar_session.send_video_focus(false);
                         wfd_session.request_pause();
                         break;
@@ -646,7 +707,7 @@ int main(int argc, char** argv) {
                         ucar_session.send_video_focus(true);
                         wfd_session.request_resume();
                         if (hmi_foreground && session_state == carlink::STATE_STREAMING) {
-                            video_renderer.set_visible(true);
+                            set_projection_visible(true);
                         }
                         break;
                     case carlink::IPC_INPUT_ROTATE: {
@@ -679,6 +740,9 @@ int main(int argc, char** argv) {
                             else if (msg.arg0 == carlink::KEY_IDRIVE_MENU) cl_key = 3; // HOME
                             else if (msg.arg0 == carlink::KEY_MFL_NEXT) cl_key = 87; // MEDIA_NEXT
                             else if (msg.arg0 == carlink::KEY_MFL_PREV) cl_key = 88; // MEDIA_PREVIOUS
+                            else if (msg.arg0 == carlink::KEY_MFL_VOICE) {
+                                carlife_hu.trigger_voice_assistant(video_renderer.is_visible());
+                            }
                             if (cl_key > 0) carlife_hu.send_hard_key(cl_key);
                         }
                         ucar_session.send_idrive_input(msg.arg0, msg.arg1);
@@ -697,6 +761,8 @@ int main(int argc, char** argv) {
     bmw_input.stop();
     carlife_hu.stop();
     usb_mgr.stop();
+    volume_osd.stop();
+    bmw_audio.shutdown();
     video_renderer.shutdown();
     if (hmi_fd >= 0) ::close(hmi_fd);
     if (ctrl_fd >= 0) ::close(ctrl_fd);

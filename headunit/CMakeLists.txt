@@ -31,6 +31,8 @@ add_executable(nbt-carlinkd
     src/protocol/wfd_rtsp_server.cpp
     src/media/rtp_ts_demuxer.cpp
     src/media/mmr_video_sink.cpp
+    src/media/bmw_audio.cpp
+    src/media/volume_osd.cpp
     src/media/qnx_screen_renderer.cpp
 )
 

@@ -291,6 +291,13 @@ int clamp_int(int v, int lo, int hi) {
     return v;
 }
 
+uint64_t mono_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
 int read_live_knob_mode(int fallback_mode) {
     static time_t s_last_check = 0;
     static int    s_cached     = -1;
@@ -490,9 +497,18 @@ struct BmwInputManager::Impl {
     bool              ccs_push_down;
     bool              ccs_slot_down[7];
 
-    // MFL steering-wheel skip button state
+    // MFL steering-wheel skip & PTT voice button state
     bool              mfl_next_down;
     bool              mfl_prev_down;
+    bool              ptt_down;
+    bool              ptt_fired;
+    uint64_t          ptt_down_ms;
+
+    // AudioMaster (0x20 / 0x0C08) amplifier volume deduplication state
+    int               last_vol_level;
+    int               last_vol_max;
+    int               last_vol_min;
+    uint64_t          last_vol_ms;
 
     // Virtual cursor coordinates (used when knob_mode == 1 in Settings)
     int               cursor_x;
@@ -520,6 +536,13 @@ struct BmwInputManager::Impl {
           ccs_push_down(false),
           mfl_next_down(false),
           mfl_prev_down(false),
+          ptt_down(false),
+          ptt_fired(false),
+          ptt_down_ms(0),
+          last_vol_level(-1),
+          last_vol_max(-1),
+          last_vol_min(-1),
+          last_vol_ms(0),
           cursor_x(static_cast<int>((c.width > 0 ? c.width : 1280) / 2)),
           cursor_y(static_cast<int>((c.height > 0 ? c.height : 480) / 2)) {
         std::memset(slot_down, 0, sizeof(slot_down));
@@ -538,8 +561,11 @@ struct BmwInputManager::Impl {
         ccs_last_pos  = -1;
         ccs_tilt_key  = 0;
         ccs_push_down = false;
-        mfl_next_down = false;
-        mfl_prev_down = false;
+        mfl_next_down  = false;
+        mfl_prev_down  = false;
+        ptt_down       = false;
+        ptt_fired      = false;
+        last_vol_level = -1;
         std::memset(slot_down, 0, sizeof(slot_down));
         std::memset(ccs_slot_down, 0, sizeof(ccs_slot_down));
     }
@@ -610,6 +636,7 @@ struct BmwInputManager::Impl {
         ::gettimeofday(&last_frame, nullptr);
 
         while (running) {
+            check_ptt_hold_tick();
             const bool want = cbs.is_overlay_visible && cbs.is_overlay_visible();
             if (!want && sock >= 0) {
                 ::close(sock);
@@ -882,9 +909,10 @@ struct BmwInputManager::Impl {
             most_stage = 2;
             dsi_set_notification(kAttrCommState);
 
-            // Subscribe strictly to iDrive front controllers (0xE5xx) + steering wheel MFL (0x1502)
+            // Subscribe to iDrive controllers (0xE5xx), steering wheel MFL (0x1501/0x1502), & AudioMaster (0x2000)
             static const uint16_t kDevKeys[] = {
-                0xE510U, 0xE503U, 0xE505U, 0xE512U, 0xE514U, 0xE501U, 0xE502U, 0x1502U
+                0xE510U, 0xE503U, 0xE505U, 0xE512U, 0xE514U, 0xE501U, 0xE502U,
+                0x1501U, 0x1502U, 0x2000U
             };
             std::vector<uint8_t> req;
             put_le32(req, client_id);
@@ -894,7 +922,7 @@ struct BmwInputManager::Impl {
             }
             while ((req.size() % 4U) != 0U) req.push_back(0);
             dsi_send_request(kReqRegisterDevCtrls, req);
-            std::printf("[BMW-MOST] Subscribed iDrive knob (0xE5) + steering wheel MFL (0x15) status events\n");
+            std::printf("[BMW-MOST] Subscribed iDrive knob (0xE5) + MFL voice/media (0x15) + AudioMaster volume (0x20)\n");
             return;
         }
 
@@ -913,18 +941,79 @@ struct BmwInputManager::Impl {
 
         if (op != 0x0CU) return; // Only observe Status (0xC) messages
 
-        if (fblock == 0x15U && inst == 0x02U) {
-            handle_mfl_status(fkt, d, pay_len);
+        if (fblock == 0x15U) {
+            handle_mfl_status(inst, fkt, d, pay_len);
+        } else if (fblock == 0x20U && fkt == 0x0C08U) {
+            handle_volume_status(d, pay_len);
         } else if (fblock == 0xE5U) {
             handle_idrive_ccs_status(inst, fkt, d, pay_len);
         }
     }
 
-    void handle_mfl_status(uint16_t fkt, const uint8_t* d, size_t n) {
+    void handle_volume_status(const uint8_t* d, size_t n) {
+        if (!d || n < 5) return;
+        int level = d[2];
+        int vmin  = d[3];
+        int vmax  = d[4];
+        if (vmax <= 0 || level > vmax) return;
+        uint64_t now = mono_ms();
+        if (level == last_vol_level && vmax == last_vol_max && vmin == last_vol_min &&
+            (now - last_vol_ms) < 40ULL) {
+            return;
+        }
+        last_vol_level = level;
+        last_vol_max   = vmax;
+        last_vol_min   = vmin;
+        last_vol_ms    = now;
+
+        int pct = (level * 100) / vmax;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        std::printf("[BMW-VOL] AudioMaster amplifier volume: %d/%d (%d%%, min=%d)\n",
+                    level, vmax, pct, vmin);
+        if (cbs.on_volume_changed) {
+            cbs.on_volume_changed(pct);
+        }
+    }
+
+    void handle_mfl_status(uint8_t inst, uint16_t fkt, const uint8_t* d, size_t n) {
         if (!d || n < 1) return;
-        if (fkt != 0x511U && fkt != 0xC07U) return;
         const bool streaming = cbs.is_streaming && cbs.is_streaming();
+        const bool visible   = cbs.is_overlay_visible && cbs.is_overlay_visible();
         uint8_t v = d[0];
+
+        // Steering-wheel Voice Assistant (PTT) button: MOST 0x15 fkt 0x512 (1=pressed, 0=released, 3=cancel)
+        if (fkt == 0x512U) {
+            uint64_t now = mono_ms();
+            if (v == 0x01U) {
+                ptt_down    = true;
+                ptt_fired   = false;
+                ptt_down_ms = now;
+                std::printf("[BMW-PTT] Steering-wheel voice button PRESSED (15/%02X fkt=0x512)\n", inst);
+            } else if (v == 0x03U) {
+                ptt_down  = false;
+                ptt_fired = false;
+                std::printf("[BMW-PTT] Steering-wheel voice button CANCELLED\n");
+            } else if (v == 0x00U) {
+                bool was_down = ptt_down;
+                bool already  = ptt_fired;
+                uint64_t held = (was_down && now >= ptt_down_ms) ? (now - ptt_down_ms) : 0ULL;
+                ptt_down      = false;
+                ptt_fired     = false;
+                if (was_down && !already) {
+                    bool is_long = (held >= 650ULL);
+                    std::printf("[BMW-PTT] Steering-wheel voice button RELEASED (%llu ms, %s)\n",
+                                static_cast<unsigned long long>(held), is_long ? "long" : "short");
+                    // Trigger CarLife+ / OPPO Car+ voice assistant on both short & long press while active!
+                    if ((visible || (is_long && streaming)) && cbs.on_voice_button) {
+                        cbs.on_voice_button(is_long);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (fkt != 0x511U && fkt != 0xC07U) return;
         if (v == 0x02U && !mfl_next_down) {
             mfl_next_down = true;
             if (streaming && cbs.on_hard_key) {
@@ -940,6 +1029,19 @@ struct BmwInputManager::Impl {
         } else if (v == 0x00U) {
             mfl_next_down = false;
             mfl_prev_down = false;
+        }
+    }
+
+    void check_ptt_hold_tick() {
+        if (!ptt_down || ptt_fired) return;
+        uint64_t now = mono_ms();
+        if (now >= ptt_down_ms && (now - ptt_down_ms) >= 650ULL) {
+            ptt_fired = true;
+            const bool streaming = cbs.is_streaming && cbs.is_streaming();
+            std::printf("[BMW-PTT] Steering-wheel voice button LONG-PRESS >=650ms -> waking Voice Assistant!\n");
+            if (streaming && cbs.on_voice_button) {
+                cbs.on_voice_button(true);
+            }
         }
     }
 
@@ -1197,6 +1299,12 @@ void BmwInputManager::stop() {
     if (impl_->touch_thread_started) {
         pthread_join(impl_->touch_thread, nullptr);
         impl_->touch_thread_started = false;
+    }
+}
+
+void BmwInputManager::on_timer_tick() {
+    if (impl_ && impl_->running) {
+        impl_->check_ptt_hold_tick();
     }
 }
 
