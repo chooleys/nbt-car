@@ -312,27 +312,93 @@ int connect_with_timeout(const std::string& ip, uint16_t port, int timeout_ms) {
     return fd;
 }
 
-// Parse /var/opt/conn/dhcpd.wfd0.leases for active phone IP addresses on BMW wfd0
+// Parse active phone IP addresses across both BMW uap0 (dnsmasq) and wfd0 (dhcpd) hotspots
+static const uint16_t kCarlifeBeaconPort = 17239U;
+
+void add_unique_ip(std::vector<std::string>& ips, const char* raw) {
+    if (!raw || !raw[0]) return;
+    if (std::strncmp(raw, "172.16.224.", 11) != 0 && std::strncmp(raw, "172.16.222.", 11) != 0) return;
+    std::string ip(raw);
+    if (ip == "172.16.224.1" || ip == "172.16.222.1") return;
+    for (size_t i = 0; i < ips.size(); ++i) {
+        if (ips[i] == ip) return;
+    }
+    ips.push_back(ip);
+}
+
 std::vector<std::string> collect_wfd_lease_ips() {
     std::vector<std::string> ips;
-    FILE* fp = std::fopen("/var/opt/conn/dhcpd.wfd0.leases", "r");
-    if (!fp) return ips;
-    char line[256];
-    while (std::fgets(line, sizeof(line), fp)) {
-        if (std::strncmp(line, "lease ", 6) == 0) {
-            char ip_buf[64];
-            if (std::sscanf(line + 6, "%63s", ip_buf) == 1) {
-                std::string ip(ip_buf);
-                bool dup = false;
-                for (size_t i = 0; i < ips.size(); ++i) {
-                    if (ips[i] == ip) { dup = true; break; }
+    static const char* const kDhcpdFiles[] = {
+        "/var/opt/conn/dhcpd.wfd0.leases",
+        "/var/opt/conn/dhcpd.uap0.leases"
+    };
+    for (size_t f = 0; f < sizeof(kDhcpdFiles) / sizeof(kDhcpdFiles[0]); ++f) {
+        FILE* fp = std::fopen(kDhcpdFiles[f], "r");
+        if (!fp) continue;
+        char line[256];
+        while (std::fgets(line, sizeof(line), fp)) {
+            if (std::strncmp(line, "lease ", 6) == 0) {
+                char ip_buf[64];
+                if (std::sscanf(line + 6, "%63s", ip_buf) == 1) {
+                    add_unique_ip(ips, ip_buf);
                 }
-                if (!dup) ips.push_back(ip);
             }
         }
+        std::fclose(fp);
     }
-    std::fclose(fp);
+
+    static const char* const kDnsmasqFiles[] = {
+        "/var/opt/conn/dnsmasq.leases",
+        "/dev/shmem/dnsmasq.leases",
+        "/tmp/dnsmasq.leases"
+    };
+    for (size_t f = 0; f < sizeof(kDnsmasqFiles) / sizeof(kDnsmasqFiles[0]); ++f) {
+        FILE* fp = std::fopen(kDnsmasqFiles[f], "r");
+        if (!fp) continue;
+        char line[256];
+        while (std::fgets(line, sizeof(line), fp)) {
+            char exp_buf[32], mac_buf[32], ip_buf[64];
+            if (std::sscanf(line, "%31s %31s %63s", exp_buf, mac_buf, ip_buf) == 3) {
+                add_unique_ip(ips, ip_buf);
+            }
+        }
+        std::fclose(fp);
+    }
     return ips;
+}
+
+int create_beacon_udp_socket(uint16_t port) {
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port);
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void broadcast_carlife_beacon(int udp_fd) {
+    if (udp_fd < 0) return;
+    static const char kMsg[] = "NBTCARLIFE_BEACON:17240\n";
+    static const char* const kBcasts[] = {"172.16.224.255", "172.16.222.255"};
+    for (size_t i = 0; i < 2; ++i) {
+        struct sockaddr_in dst;
+        std::memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port   = htons(kCarlifeBeaconPort);
+        if (::inet_pton(AF_INET, kBcasts[i], &dst.sin_addr) == 1) {
+            ::sendto(udp_fd, kMsg, sizeof(kMsg) - 1, 0,
+                     reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst));
+        }
+    }
 }
 
 #ifdef CARLINK_USE_MBEDTLS
@@ -450,6 +516,8 @@ struct CarlifeHuServer::Impl {
     volatile bool       handshake_done;
     int                 listen_fds[CL_CH_COUNT];
     int                 sock_fds[CL_CH_COUNT];
+    int                 beacon_tcp_fd;
+    int                 beacon_udp_fd;
     pthread_t           main_thread;
     bool                main_thread_started;
     pthread_t           rsa_thread;
@@ -480,6 +548,8 @@ struct CarlifeHuServer::Impl {
           handshake_done(false),
           main_thread_started(false),
           rsa_thread_started(false),
+          beacon_tcp_fd(-1),
+          beacon_udp_fd(-1),
           cmd_encrypted(false),
           video_crypto(0),
           video_chunks(0)
@@ -587,6 +657,15 @@ struct CarlifeHuServer::Impl {
                 ::close(listen_fds[i]);
                 listen_fds[i] = -1;
             }
+        }
+        if (beacon_tcp_fd >= 0) {
+            ::shutdown(beacon_tcp_fd, SHUT_RDWR);
+            ::close(beacon_tcp_fd);
+            beacon_tcp_fd = -1;
+        }
+        if (beacon_udp_fd >= 0) {
+            ::close(beacon_udp_fd);
+            beacon_udp_fd = -1;
         }
         if (main_thread_started) {
             pthread_join(main_thread, nullptr);
@@ -1094,9 +1173,12 @@ struct CarlifeHuServer::Impl {
                              kCarlifeBridgePorts[i], std::strerror(errno));
             }
         }
-        std::printf("[CARLIFE] Ready. Bridge listen=:17240..19440 | Direct probe=wfd0 leases:7240\n");
+        beacon_tcp_fd = create_listen_socket(kCarlifeBeaconPort);
+        beacon_udp_fd = create_beacon_udp_socket(kCarlifeBeaconPort);
+        std::printf("[CARLIFE] Ready. Beacon=:17239(TCP/UDP) | Bridge=:17240..19440 | Direct probe=uap0+wfd0:7240\n");
 
         time_t last_direct_scan = 0;
+        time_t last_beacon_ts   = 0;
         time_t bridge_first_ts  = 0;
 
         while (running) {
@@ -1108,6 +1190,14 @@ struct CarlifeHuServer::Impl {
                     FD_SET(listen_fds[i], &rfds);
                     if (listen_fds[i] > max_fd) max_fd = listen_fds[i];
                 }
+            }
+            if (beacon_tcp_fd >= 0) {
+                FD_SET(beacon_tcp_fd, &rfds);
+                if (beacon_tcp_fd > max_fd) max_fd = beacon_tcp_fd;
+            }
+            if (beacon_udp_fd >= 0) {
+                FD_SET(beacon_udp_fd, &rfds);
+                if (beacon_udp_fd > max_fd) max_fd = beacon_udp_fd;
             }
 
             struct timeval tv;
@@ -1121,6 +1211,31 @@ struct CarlifeHuServer::Impl {
 
             time_t now = std::time(nullptr);
             if (sr > 0) {
+                // Stateless TCP readiness probe (:17239) -> never disturbs 7-channel session state!
+                if (beacon_tcp_fd >= 0 && FD_ISSET(beacon_tcp_fd, &rfds)) {
+                    struct sockaddr_in peer;
+                    socklen_t plen = sizeof(peer);
+                    int bfd = ::accept(beacon_tcp_fd, reinterpret_cast<struct sockaddr*>(&peer), &plen);
+                    if (bfd >= 0) {
+                        static const char kReady[] = "NBTCARLIFE_READY v1.0.0\n";
+                        ::send(bfd, kReady, sizeof(kReady) - 1, 0);
+                        ::close(bfd);
+                    }
+                }
+                // Stateless UDP readiness ping (:17239)
+                if (beacon_udp_fd >= 0 && FD_ISSET(beacon_udp_fd, &rfds)) {
+                    char ubuf[128];
+                    struct sockaddr_in peer;
+                    socklen_t plen = sizeof(peer);
+                    ssize_t un = ::recvfrom(beacon_udp_fd, ubuf, sizeof(ubuf), 0,
+                                            reinterpret_cast<struct sockaddr*>(&peer), &plen);
+                    if (un > 0) {
+                        static const char kReady[] = "NBTCARLIFE_READY v1.0.0\n";
+                        ::sendto(beacon_udp_fd, kReady, sizeof(kReady) - 1, 0,
+                                 reinterpret_cast<const struct sockaddr*>(&peer), plen);
+                    }
+                }
+
                 for (int i = 0; i < CL_CH_COUNT; ++i) {
                     if (listen_fds[i] >= 0 && FD_ISSET(listen_fds[i], &rfds)) {
                         struct sockaddr_in peer;
@@ -1137,6 +1252,12 @@ struct CarlifeHuServer::Impl {
                         }
                     }
                 }
+            }
+
+            // Broadcast UDP auto-discovery beacon every 2s on uap0 + wfd0 while waiting for phone
+            if ((now - last_beacon_ts) >= 2) {
+                last_beacon_ts = now;
+                broadcast_carlife_beacon(beacon_udp_fd);
             }
 
             // Count accepted bridge channels

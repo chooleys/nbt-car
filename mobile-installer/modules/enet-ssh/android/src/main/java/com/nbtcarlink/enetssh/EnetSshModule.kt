@@ -158,6 +158,32 @@ class EnetSshModule : Module() {
       return@AsyncFunction CarLifeBridge.launchVendorCarApp(ctx, killFirst)
     }
 
+    AsyncFunction("getAutoConnectStatus") {
+      val ctx = requireContext()
+      return@AsyncFunction CarLifeAutoService.getAutoConnectStatus(ctx)
+    }
+
+    AsyncFunction("setAutoConnectEnabled") { enabled: Boolean, preferredHuIp: String ->
+      val ctx = requireContext()
+      CarLifeAutoService.setAutoEnabled(ctx, enabled, preferredHuIp)
+      return@AsyncFunction CarLifeAutoService.getAutoConnectStatus(ctx)
+    }
+
+    AsyncFunction("saveBmwWifiSuggestion") { ssid: String, passphrase: String ->
+      val ctx = requireContext()
+      return@AsyncFunction CarLifeAutoService.saveBmwWifiSuggestion(ctx, ssid, passphrase)
+    }
+
+    AsyncFunction("requestOverlayPermission") {
+      val ctx = requireContext()
+      return@AsyncFunction CarLifeAutoService.requestOverlayPermission(ctx)
+    }
+
+    AsyncFunction("requestBatteryExemption") {
+      val ctx = requireContext()
+      return@AsyncFunction CarLifeAutoService.requestBatteryExemption(ctx)
+    }
+
     AsyncFunction("fetchGitHubReleases") {
       try {
         val ctx = requireContext()
