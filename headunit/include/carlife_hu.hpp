@@ -46,10 +46,22 @@ enum CarlifeChIndex {
 };
 
 struct CarlifeHuCallbacks {
-    std::function<void(SessionState, const std::string&)> on_state_changed;
-    std::function<void(uint32_t, uint32_t)>               on_video_size_changed;
-    std::function<void(const media::AccessUnit&)>         on_video_frame;
-    std::function<void(const uint8_t*, size_t, int)>      on_audio_pcm; // ch: MEDIA/TTS
+    std::function<void(SessionState, const std::string&)>     on_state_changed;
+    std::function<void(uint32_t, uint32_t)>                   on_video_size_changed;
+    std::function<void(const media::AccessUnit&)>             on_video_frame;
+
+    // Decoded CarLife+ MEDIA audio (0x30001..0x30006, 44.1k/48k stereo S16LE PCM)
+    std::function<void(uint32_t rate, uint32_t ch, uint32_t bits)> on_media_audio_init;
+    std::function<void(bool pause_only)>                      on_media_audio_stop;
+    std::function<void(const uint8_t* pcm, size_t len)>       on_media_audio_pcm;
+
+    // Decoded CarLife+ TTS / Voice Assistant speech (0x40001..0x40003, 16k/24k/48k S16LE PCM)
+    std::function<void(uint32_t rate, uint32_t ch, uint32_t bits)> on_tts_audio_init;
+    std::function<void()>                                     on_tts_audio_stop;
+    std::function<void(const uint8_t* pcm, size_t len)>       on_tts_audio_pcm;
+
+    // CarLife+ Voice Recognition (VR) HU roof microphone open/close request from phone
+    std::function<void(bool open)>                            on_vr_mic_request;
 };
 
 /**
@@ -58,14 +70,12 @@ struct CarlifeHuCallbacks {
  * Works with stock OPPO Car+ (com.oplus.ocar), Xiaomi CarWith, vivo Jovi InCar, Honor Auto:
  *  - Mode A (Reverse-Bridge, Primary): accepts 7 TCP streams on :17240..19440 from our
  *    zero-root Android companion app (which bridges local 127.0.0.1:7240..9440 over BMW Wi-Fi).
- *  - Mode B (Direct Outbound): periodically checks /var/opt/conn/dhcpd.wfd0.leases (and optional
- *    phone_ip) for any peer directly exposing TCP :7240 and opens all 7 outbound sockets.
- *  - Runs the full CarLife+ handshake (0x18001 -> 0x18048 -> 0x1804a/0x18003/0x18027/0x18052
- *    -> pre-warmed RSA-2048 0x1806b -> RSA PKCS#1 v1.5 decrypt AES key 0x1006c -> 0x1806d
- *    -> AES/ECB/PKCS5 0x18007 BMW CID size -> 0x18009 VIDEO_ACK).
- *  - Decrypts H.264 Annex-B video chunks (0x20001) and feeds directly into MmrVideoSink (IVA-HD).
- *  - AES/ECB/PKCS5-encrypts BMW iDrive rotary/button hard keys (0x68008) & ID6 multi-touch (0x68001)
- *    on TOUCH channel with exact panel-to-stream coordinate mapping.
+ *  - Mode B (Direct Outbound): periodically checks /var/opt/conn/dhcpd.wfd0.leases for any peer
+ *    directly exposing TCP :7240 and opens all 7 outbound sockets.
+ *  - Decrypts H.264 Annex-B video chunks (0x20001) -> MmrVideoSink (IVA-HD).
+ *  - Decrypts & parses MEDIA (0x30001/0x30006) & TTS (0x40001/0x40003) -> BmwAudioEngine (A2I 0x1d0).
+ *  - AES/ECB/PKCS5-encrypts BMW iDrive rotary/button hard keys (0x68008), ID6 multi-touch (0x68001),
+ *    steering-wheel Voice Assistant wake-up, and 16kHz mono roof microphone VR uplink (0x58001).
  */
 class CarlifeHuServer {
 public:
@@ -85,6 +95,12 @@ public:
     bool send_touch(int action, int panel_x, int panel_y); // action: 0=DOWN, 1=MOVE, 2=UP
     // Composite multi-touch 0x68001 (MotionEvent action: 0=DOWN, 1=UP, 2=MOVE, 5|(idx<<8)=PTR_DOWN, 6|(idx<<8)=PTR_UP)
     bool send_touch_action(int motion_action, int panel_x0, int panel_y0, int panel_x1 = -1, int panel_y1 = -1);
+
+    // Steering-wheel Voice Assistant trigger (wakes OPPO Car+ Xiaobu / Breeno Voice Assistant)
+    bool trigger_voice_assistant(bool overlay_visible);
+
+    // Stream 16kHz 16-bit mono PCM from BMW roof microphone over CL_CH_VR (0x58001 MSG_VR_DATA)
+    bool send_vr_mic_pcm(const uint8_t* pcm_s16le, size_t byte_len);
 
     // Standalone self-test for RSA-2048 + AES-ECB crypto readiness
     static bool self_test_crypto(std::string* out_report);

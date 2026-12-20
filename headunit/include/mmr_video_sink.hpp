@@ -14,8 +14,16 @@ static const char* kDefaultAnnexbFifo = "/var/opt/carlink/annexb.fifo";
 static const char* kShmemOverlayFile  = "/dev/shmem/nbt-carlink-overlay";
 
 /**
- * Universal BMW NBT EVO (ID5/ID6) Hardware H.264 Video Sink via QNX mm-renderer
- * + mdevpush:/dev/name/local/mdev (TI OMAP5432 IVA-HD) + LayerManager surface "1283".
+ * Universal BMW NBT EVO (ID5/ID6) Hardware H.264 Video Sink via QNX Screen Window Group
+ * + QNX mm-renderer + mdevpush:/dev/name/local/mdev (TI OMAP5432 IVA-HD) + LayerManager surface "1283".
+ *
+ * Eliminates the TI OMAP5432 IVA-HD VIDDEC3 NV12 edge-padding (PADX=32, PADY=24) white border by:
+ *  1. Creating a full-panel (e.g. 1280x480) RGBA8888 QNX Screen parent window "1283" filled with
+ *     opaque black in window group "clvideogrp<pid>" and attaching mm-renderer output into that group.
+ *  2. Inspecting LayerManager surface 1283's original buffer dimensions and automatically applying
+ *     (32, 24) IVA-HD active-region source cropping whenever LayerManager binds directly to a padded
+ *     1344x528 NV12 decoder surface.
+ *  3. Compositing optional translucent OSD overlay surface (e.g. 1285 volume pill) on top of 1283.
  */
 class MmrVideoSink {
 public:
@@ -29,12 +37,16 @@ public:
     void set_stream_dimensions(uint32_t stream_w, uint32_t stream_h);
     void set_sps_size_callback(std::function<void(uint32_t, uint32_t)> cb) { on_sps_size_changed_ = cb; }
 
+    // Optional LayerManager surface ID placed above surface 1283 in layer 0x80000000 (e.g. 1285 volume pill)
+    void set_overlay_surface(uint32_t surface_id);
+    uint32_t overlay_surface() const { return overlay_surface_; }
+
     uint32_t panel_width() const { return width_; }
     uint32_t panel_height() const { return height_; }
     uint32_t stream_width() const { return stream_width_; }
     uint32_t stream_height() const { return stream_height_; }
 
-    // Lazily create clvideoctx + mdevpush pipeline when a phone session starts streaming
+    // Lazily create QNX Screen window + clvideoctx + mdevpush pipeline when a phone session starts streaming
     bool ensure_mmr_connected();
     // Tear down decoder context & hide surface 1283 when phone disconnects (leaves CarPlay intact)
     void release_session();
@@ -42,8 +54,7 @@ public:
     void set_visible(bool visible);
     bool is_visible() const { return visible_; }
 
-    // Periodic 1s check while visible: verifies LayerManager surface 1283 exists (~1s after 1st post)
-    // and enforces full-panel source/destination regions even on VFR static screens!
+    // Periodic 1s check while visible: verifies LayerManager surface 1283 geometry & eliminates IVA-HD padding
     void on_timer_tick();
 
     // Push complete Annex-B H.264 AccessUnit into TI IVA-HD via /dev/name/local/mdev
@@ -77,6 +88,11 @@ private:
     uint32_t             stream_width_;
     uint32_t             stream_height_;
     uint32_t             fps_;
+    uint32_t             overlay_surface_;
+    int                  src_crop_x_;
+    int                  src_crop_y_;
+    uint32_t             src_crop_w_;
+    uint32_t             src_crop_h_;
     uint64_t             submitted_frames_;
     std::vector<uint8_t> cached_sps_pps_;
     std::function<void(uint32_t, uint32_t)> on_sps_size_changed_;

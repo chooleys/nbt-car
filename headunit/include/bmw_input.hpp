@@ -11,7 +11,7 @@ namespace carlink {
 struct BmwInputCallbacks {
     // True when CarLife+ surface 1283 is actively visible on the central display
     std::function<bool()> is_overlay_visible;
-    // True when CarLife+ session is active (even if minimized to background, for MFL media skip)
+    // True when CarLife+ session is active (even if minimized to background, for MFL media skip / voice)
     std::function<bool()> is_streaming;
 
     // Multi-touch event in physical panel pixels (0..panel_w-1, 0..panel_h-1)
@@ -25,23 +25,25 @@ struct BmwInputCallbacks {
 
     // Driver pressed physical MENU on iDrive console while CarLife+ is on screen -> exit to native ID6
     std::function<void()> on_exit_to_idrive;
+
+    // BMW AudioMaster amplifier volume changed (MOST FBlock 0x20 fkt 0x0C08) -> 0..100%
+    std::function<void(int volume_pct)> on_volume_changed;
+
+    // Driver pressed steering-wheel Voice Assistant (PTT) button (MOST FBlock 0x15 fkt 0x512)
+    std::function<void(bool is_long_press)> on_voice_button;
 };
 
 /**
- * Native BMW NBT EVO (ID5/ID6) Hardware Input Capture Manager:
+ * Native BMW NBT EVO (ID5/ID6) Hardware Input & Volume Capture Manager:
  *  1. Touchscreen Forwarder (UDP 0.0.0.0:30567, PDU magic 0xB0048002):
  *     - Binds UDP 30567 (SO_REUSEADDR/SO_REUSEPORT) ONLY while CarLife+ surface 1283 is visible,
  *       and immediately closes the socket when hidden so native iDrive touchscreen works normally.
- *     - Calls connect() to the touch controller peer on first 0xB0048002 datagram (cached in
- *       /var/opt/carlink/touch-peer) so 3D gesture camera PDUs still route to HmiMain3D.
- *     - Reassembles single- and multi-datagram 12-record touch frames (800x480 / 1280x480 / 1440x540),
- *       supports 1-finger & 2-finger pinch gestures + 400ms stuck-finger release.
- *  2. Observe-Only MOST Bus iDrive Controller (FBlock 0xE5) & Steering Wheel (FBlock 0x15) Listener:
+ *  2. Observe-Only MOST Bus iDrive Controller (0xE5), Steering Wheel MFL (0x15), & AudioMaster (0x20):
  *     - Runtime dlopen("/opt/sys/lib/libsys_dsi_colibry.cpp-ne.so.8") attached to
  *       MOSTSubSystem.DSYSMOSTServer (4.5) in strictly read/observe-only mode.
- *     - Decodes both CCS35up (fkt 0xC46/0xC47/0xC4F) and older CCS (fkt 0xC10/0xC20) rotary knob,
- *       4-way tilt, center push, MENU/BACK/OPTIONS/MEDIA console keys, plus MFL (fkt 0x511/0xC07)
- *       steering-wheel previous/next track keys.
+ *     - Decodes CCS35up & CCS rotary knob, 4-way tilt, center push, MENU/BACK/OPTIONS/MEDIA keys,
+ *       MFL prev/next track (fkt 0x511/0xC07), MFL Voice Assistant PTT button (fkt 0x512), and
+ *       real-time BMW amplifier master volume level (0x20/0x0C08).
  */
 class BmwInputManager {
 public:
@@ -50,6 +52,9 @@ public:
 
     bool start();
     void stop();
+
+    // Periodic timer tick (fires instant long-press feedback while steering-wheel PTT is held >= 650ms)
+    void on_timer_tick();
 
     // Read-only diagnostic check for Colibry DSI symbols & UDP 30567 availability
     static bool probe_input(std::string* out_report);

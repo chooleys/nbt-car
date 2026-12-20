@@ -1,6 +1,7 @@
 #include "carlife_hu.hpp"
 
 #include <arpa/inet.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,11 +54,27 @@ static const uint32_t kRxEncryptedSeed     = 0x1006cU;
 static const uint32_t kRxMdEncryptReady    = 0x1006eU;
 
 static const uint32_t kMsgVideoChunk       = 0x20001U;
+static const uint32_t kMsgMediaInit        = 0x30001U;
+static const uint32_t kMsgMediaStop        = 0x30002U;
+static const uint32_t kMsgMediaPause       = 0x30003U;
+static const uint32_t kMsgMediaResume      = 0x30004U;
+static const uint32_t kMsgMediaPcm         = 0x30006U;
+static const uint32_t kMsgTtsInit          = 0x40001U;
+static const uint32_t kMsgTtsStop          = 0x40002U;
+static const uint32_t kMsgTtsPcm           = 0x40003U;
+static const uint32_t kMsgVrAudioInit      = 0x50001U;
+static const uint32_t kMsgVrAudioData      = 0x50002U;
+static const uint32_t kMsgVrAudioStop      = 0x50003U;
+static const uint32_t kMsgVrAudioInterrupt = 0x50004U;
+static const uint32_t kMsgVrMicData        = 0x58001U;
 static const uint32_t kMsgTouchAction      = 0x68001U;
 static const uint32_t kMsgTouchDown        = 0x68002U;
 static const uint32_t kMsgTouchUp          = 0x68003U;
 static const uint32_t kMsgTouchMove        = 0x68004U;
 static const uint32_t kMsgHardKey          = 0x68008U;
+
+static const uint32_t kRxMicRecordEnd      = 0x10023U;
+static const uint32_t kRxMicRecordRecog    = 0x10024U;
 
 static const size_t kMaxSmallBody = 0x7fffU;
 static const size_t kMaxMediaBody = 0x200000U; // 2 MB
@@ -165,6 +182,72 @@ bool pb_extract_field1_bytes(const uint8_t* b, size_t len, std::vector<uint8_t>&
         }
     }
     return false;
+}
+
+// Parse CarLife Audio Init protobuf {1: sample_rate, 2: channels, 3: bits}
+bool parse_audio_config_pb(const uint8_t* b, size_t len, uint32_t* out_rate, uint32_t* out_ch, uint32_t* out_bits) {
+    if (!b || len == 0 || len > 64) return false;
+    uint32_t rate = 0, ch = 0, bits = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pb_read_varint(b, len, pos, tag)) return false;
+        uint32_t field = static_cast<uint32_t>(tag >> 3);
+        uint32_t wire  = static_cast<uint32_t>(tag & 7ULL);
+        if (wire == 0) {
+            uint64_t v = 0;
+            if (!pb_read_varint(b, len, pos, v)) return false;
+            if (field == 1) rate = static_cast<uint32_t>(v);
+            else if (field == 2) ch = static_cast<uint32_t>(v);
+            else if (field == 3) bits = static_cast<uint32_t>(v);
+        } else if (wire == 2) {
+            uint64_t flen = 0;
+            if (!pb_read_varint(b, len, pos, flen) || pos + flen > len) return false;
+            pos += static_cast<size_t>(flen);
+        } else if (wire == 5) {
+            if (pos + 4 > len) return false;
+            pos += 4;
+        } else if (wire == 1) {
+            if (pos + 8 > len) return false;
+            pos += 8;
+        } else {
+            return false;
+        }
+    }
+    if (rate < 8000 || rate > 96000) return false;
+    if (ch == 0 || ch > 2) ch = 2;
+    if (bits == 0) bits = 16;
+    if (out_rate) *out_rate = rate;
+    if (out_ch)   *out_ch   = ch;
+    if (out_bits) *out_bits = bits;
+    return true;
+}
+
+void analyze_pcm_s16le(const uint8_t* data, size_t len, double* out_rms, bool* out_noise_like) {
+    if (out_rms) *out_rms = 0.0;
+    if (out_noise_like) *out_noise_like = false;
+    if (!data || len < 8) return;
+    size_t n = len / 2;
+    if (n > 2048) n = 2048;
+    double sum_sq   = 0.0;
+    double sum_diff = 0.0;
+    int16_t prev    = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int16_t s = static_cast<int16_t>(static_cast<uint16_t>(data[i * 2]) |
+                                         (static_cast<uint16_t>(data[i * 2 + 1]) << 8));
+        double ds = static_cast<double>(s);
+        sum_sq += ds * ds;
+        if (i > 0) {
+            double df = ds - static_cast<double>(prev);
+            sum_diff += (df >= 0.0 ? df : -df);
+        }
+        prev = s;
+    }
+    double rms = std::sqrt(sum_sq / static_cast<double>(n));
+    double avg_diff = (n > 1) ? (sum_diff / static_cast<double>(n - 1)) : 0.0;
+    if (out_rms) *out_rms = rms;
+    // Uncorrelated AES ciphertext has rms ~18900 and avg_diff/rms > 0.90; speech/music is < 0.70
+    if (out_noise_like) *out_noise_like = (rms >= 12000.0 && rms > 1.0 && (avg_diff / rms) > 0.85);
 }
 
 bool is_annexb_start(const uint8_t* b, size_t len) {
@@ -530,6 +613,11 @@ struct CarlifeHuServer::Impl {
 
     bool                cmd_encrypted;
     int                 video_crypto; // 0=unknown, 1=pkcs5, 2=plain, 3=nopad
+    int                 media_pcm_crypto; // 0=unknown, 1=plain, 2=aes_pkcs5, 3=aes_raw
+    int                 media_probe_blocks;
+    int                 media_cipher_votes;
+    bool                media_first_logged;
+    bool                tts_first_logged;
     std::vector<uint8_t> aes_key;
     uint64_t            video_chunks;
     uint32_t            panel_w;
@@ -558,6 +646,11 @@ struct CarlifeHuServer::Impl {
           beacon_udp_fd(-1),
           cmd_encrypted(false),
           video_crypto(0),
+          media_pcm_crypto(0),
+          media_probe_blocks(0),
+          media_cipher_votes(0),
+          media_first_logged(false),
+          tts_first_logged(false),
           video_chunks(0),
           panel_w(c.width > 0 ? c.width : 1280),
           panel_h(c.height > 0 ? c.height : 480),
@@ -823,6 +916,16 @@ struct CarlifeHuServer::Impl {
             // Informational notifications; no reply needed
             break;
 
+        case kRxMicRecordRecog:
+            std::printf("[CARLIFE-CMD] Phone requested HU Voice Recognition microphone OPEN (0x10024)\n");
+            if (cbs.on_vr_mic_request) cbs.on_vr_mic_request(true);
+            break;
+
+        case kRxMicRecordEnd:
+            std::printf("[CARLIFE-CMD] Phone requested HU Voice Recognition microphone CLOSE (0x10023)\n");
+            if (cbs.on_vr_mic_request) cbs.on_vr_mic_request(false);
+            break;
+
         case kRxEligibility: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
             std::printf("[CARLIFE-CMD] 0x1004b eligibility plain=%s\n",
@@ -1086,6 +1189,184 @@ struct CarlifeHuServer::Impl {
         }
     }
 
+    std::vector<uint8_t> decrypt_short_config_frame(const std::vector<uint8_t>& body) {
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&crypto_mu);
+        bool enc = cmd_encrypted && !aes_key.empty();
+        std::vector<uint8_t> k = aes_key;
+        pthread_mutex_unlock(&crypto_mu);
+        if (enc && !body.empty() && (body.size() % 16U) == 0U) {
+            std::vector<uint8_t> plain;
+            if (aes_ecb_pkcs5_decrypt(k, body.data(), body.size(), plain) && !plain.empty()) {
+                return plain;
+            }
+            if (aes_ecb_decrypt_raw(k, body.data(), body.size(), plain) && !plain.empty()) {
+                return plain;
+            }
+        }
+#endif
+        return body;
+    }
+
+    void handle_media_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
+        if (msg_id == kMsgMediaInit) {
+            std::vector<uint8_t> plain = decrypt_short_config_frame(body);
+            uint32_t rate = 44100, ch = 2, bits = 16;
+            if (parse_audio_config_pb(plain.data(), plain.size(), &rate, &ch, &bits)) {
+                std::printf("[CARLIFE-AUDIO] MEDIA 0x30001 format: %u Hz, %u ch, %u-bit\n", rate, ch, bits);
+                if (cbs.on_media_audio_init) cbs.on_media_audio_init(rate, ch, bits);
+            } else {
+                std::printf("[CARLIFE-AUDIO] MEDIA 0x30001 unparsed (%uB), keeping default 44100Hz 2ch\n",
+                            static_cast<unsigned>(body.size()));
+            }
+            return;
+        }
+        if (msg_id == kMsgMediaStop || msg_id == kMsgMediaPause) {
+            if (cbs.on_media_audio_stop) cbs.on_media_audio_stop(msg_id == kMsgMediaPause);
+            return;
+        }
+        if (msg_id == kMsgMediaResume || body.empty()) {
+            return;
+        }
+        if (msg_id != kMsgMediaPcm && body.size() <= 64U) {
+            // Short non-PCM control frame on MEDIA
+            std::vector<uint8_t> plain = decrypt_short_config_frame(body);
+            uint32_t rate = 0, ch = 0, bits = 0;
+            if (parse_audio_config_pb(plain.data(), plain.size(), &rate, &ch, &bits)) {
+                if (cbs.on_media_audio_init) cbs.on_media_audio_init(rate, ch, bits);
+            }
+            return;
+        }
+
+        const uint8_t* pcm_ptr = body.data();
+        size_t pcm_len         = body.size();
+        std::vector<uint8_t> dec;
+
+#ifdef CARLINK_USE_MBEDTLS
+        if (media_pcm_crypto == 0) {
+            if (pcm_len < 64U) {
+                media_pcm_crypto = 1;
+            } else {
+                double raw_rms = 0.0;
+                analyze_pcm_s16le(pcm_ptr, pcm_len, &raw_rms, nullptr);
+                if (raw_rms < 12000.0) {
+                    media_pcm_crypto = 1;
+                    std::printf("[CARLIFE-AUDIO] MEDIA PCM verdict: plaintext S16LE (rms=%.0f)\n", raw_rms);
+                } else {
+                    ++media_probe_blocks;
+                    pthread_mutex_lock(&crypto_mu);
+                    std::vector<uint8_t> k = aes_key;
+                    pthread_mutex_unlock(&crypto_mu);
+                    if (!k.empty() && (pcm_len % 16U) == 0U) {
+                        std::vector<uint8_t> cand;
+                        int mode_hit = 0;
+                        if (aes_ecb_pkcs5_decrypt(k, pcm_ptr, pcm_len, cand) && !cand.empty()) {
+                            double dr = 0.0;
+                            analyze_pcm_s16le(cand.data(), cand.size(), &dr, nullptr);
+                            if (dr + 1500.0 < raw_rms) mode_hit = 2;
+                        } else if (aes_ecb_decrypt_raw(k, pcm_ptr, pcm_len, cand) && !cand.empty()) {
+                            double dr = 0.0;
+                            analyze_pcm_s16le(cand.data(), cand.size(), &dr, nullptr);
+                            if (dr + 1500.0 < raw_rms) mode_hit = 3;
+                        }
+                        if (mode_hit > 0) {
+                            ++media_cipher_votes;
+                        }
+                    }
+                    if (media_probe_blocks < 3) {
+                        return; // Hold 2-3 blocks (~50ms) until cipher verdict is certain
+                    }
+                    media_pcm_crypto = (media_cipher_votes >= 2) ? 2 : 1;
+                    std::printf("[CARLIFE-AUDIO] MEDIA PCM verdict: %s (%d/%d votes)\n",
+                                (media_pcm_crypto == 2) ? "AES-ECB encrypted" : "plaintext",
+                                media_cipher_votes, media_probe_blocks);
+                }
+            }
+        }
+
+        if (media_pcm_crypto == 2 || media_pcm_crypto == 3) {
+            pthread_mutex_lock(&crypto_mu);
+            std::vector<uint8_t> k = aes_key;
+            pthread_mutex_unlock(&crypto_mu);
+            if (k.empty() || (pcm_len % 16U) != 0U) return;
+            if (!aes_ecb_pkcs5_decrypt(k, pcm_ptr, pcm_len, dec) || dec.empty()) {
+                if (!aes_ecb_decrypt_raw(k, pcm_ptr, pcm_len, dec) || dec.empty()) {
+                    return;
+                }
+            }
+            pcm_ptr = dec.data();
+            pcm_len = dec.size();
+        }
+#endif
+
+        if (!media_first_logged) {
+            media_first_logged = true;
+            std::printf("[CARLIFE-AUDIO] First MEDIA PCM chunk (%uB) -> BMW A2I speakers\n",
+                        static_cast<unsigned>(pcm_len));
+        }
+        if (cbs.on_media_audio_pcm && pcm_len >= 2U) {
+            cbs.on_media_audio_pcm(pcm_ptr, pcm_len);
+        }
+    }
+
+    void handle_tts_or_vr_downlink(int ch, uint32_t msg_id, const std::vector<uint8_t>& body) {
+        if (msg_id == kMsgTtsStop || msg_id == kMsgVrAudioStop || msg_id == kMsgVrAudioInterrupt) {
+            if (cbs.on_tts_audio_stop) cbs.on_tts_audio_stop();
+            return;
+        }
+        if (body.empty()) return;
+
+        // Short frames (<= 64B) are format init {1:rate, 2:ch, 3:bits} or control frames
+        if (body.size() <= 64U || msg_id == kMsgTtsInit || msg_id == kMsgVrAudioInit) {
+            std::vector<uint8_t> plain = decrypt_short_config_frame(body);
+            uint32_t rate = 16000, ch_cnt = 1, bits = 16;
+            if (parse_audio_config_pb(plain.data(), plain.size(), &rate, &ch_cnt, &bits)) {
+                std::printf("[CARLIFE-AUDIO] %s 0x%x format: %u Hz, %u ch, %u-bit\n",
+                            ch_name(ch), msg_id, rate, ch_cnt, bits);
+                if (cbs.on_tts_audio_init) cbs.on_tts_audio_init(rate, ch_cnt, bits);
+            }
+            return;
+        }
+
+        const uint8_t* pcm_ptr = body.data();
+        size_t pcm_len         = body.size();
+        double rms             = 0.0;
+        bool noise_like        = false;
+        analyze_pcm_s16le(pcm_ptr, pcm_len, &rms, &noise_like);
+
+        std::vector<uint8_t> dec;
+#ifdef CARLINK_USE_MBEDTLS
+        if (rms >= 12000.0 && (pcm_len % 16U) == 0U) {
+            pthread_mutex_lock(&crypto_mu);
+            std::vector<uint8_t> k = aes_key;
+            pthread_mutex_unlock(&crypto_mu);
+            if (!k.empty()) {
+                if (aes_ecb_pkcs5_decrypt(k, pcm_ptr, pcm_len, dec) && !dec.empty()) {
+                    pcm_ptr = dec.data();
+                    pcm_len = dec.size();
+                    analyze_pcm_s16le(pcm_ptr, pcm_len, &rms, &noise_like);
+                } else if (aes_ecb_decrypt_raw(k, pcm_ptr, pcm_len, dec) && !dec.empty()) {
+                    pcm_ptr = dec.data();
+                    pcm_len = dec.size();
+                    analyze_pcm_s16le(pcm_ptr, pcm_len, &rms, &noise_like);
+                }
+            }
+        }
+#endif
+        if (noise_like) {
+            // Undecryptable control/ciphertext block: drop silently so speakers never play static
+            return;
+        }
+        if (!tts_first_logged) {
+            tts_first_logged = true;
+            std::printf("[CARLIFE-AUDIO] First %s speech chunk (0x%x, %uB, rms=%.0f) -> BMW A2I speakers\n",
+                        ch_name(ch), msg_id, static_cast<unsigned>(pcm_len), rms);
+        }
+        if (cbs.on_tts_audio_pcm && pcm_len >= 2U) {
+            cbs.on_tts_audio_pcm(pcm_ptr, pcm_len);
+        }
+    }
+
     struct ReaderArg {
         Impl* self;
         int   ch;
@@ -1129,8 +1410,10 @@ struct CarlifeHuServer::Impl {
                 if (msg_id == kMsgVideoChunk) {
                     self->handle_video_chunk(ts, body);
                 }
-            } else if ((ch == CL_CH_MEDIA || ch == CL_CH_TTS) && self->cbs.on_audio_pcm && !body.empty()) {
-                self->cbs.on_audio_pcm(body.data(), body.size(), ch);
+            } else if (ch == CL_CH_MEDIA) {
+                self->handle_media_frame(msg_id, body);
+            } else if (ch == CL_CH_TTS || ch == CL_CH_VR) {
+                self->handle_tts_or_vr_downlink(ch, msg_id, body);
             }
         }
 
@@ -1144,8 +1427,13 @@ struct CarlifeHuServer::Impl {
 
     void run_active_session(const char* mode_label) {
         pthread_mutex_lock(&crypto_mu);
-        cmd_encrypted = false;
-        video_crypto  = 0;
+        cmd_encrypted      = false;
+        video_crypto       = 0;
+        media_pcm_crypto   = 0;
+        media_probe_blocks = 0;
+        media_cipher_votes = 0;
+        media_first_logged = false;
+        tts_first_logged   = false;
         aes_key.clear();
         pthread_mutex_unlock(&crypto_mu);
         handshake_done     = false;
@@ -1451,6 +1739,69 @@ bool CarlifeHuServer::send_touch(int action, int panel_x, int panel_y) {
     // Map legacy 0=DOWN, 1=MOVE, 2=UP to Android MotionEvent 0=ACTION_DOWN, 2=ACTION_MOVE, 1=ACTION_UP
     int motion_action = (action == 0) ? 0 : ((action == 2) ? 1 : 2);
     return send_touch_action(motion_action, panel_x, panel_y, -1, -1);
+}
+
+bool CarlifeHuServer::trigger_voice_assistant(bool overlay_visible) {
+    if (!impl_->session_active) return false;
+
+    // 1) Send Android KEYCODE_VOICE_ASSIST (231) over AES-encrypted 0x68008 HardKey
+    bool ok_key = send_hard_key(231);
+
+    // 2) Also tap the OPPO Car+ Xiaobu / Breeno Voice Assistant Orb directly in stream coordinates
+    //    when CarLife+ is visible on screen (widescreen dock: x=34, y=stream_h-84 -> (34,396) on 1280x480;
+    //    narrow bottom dock: x=105, y=stream_h-24), guaranteeing 100% reliable wake-up!
+    bool ok_tap = false;
+    if (overlay_visible) {
+        uint32_t sw = impl_->stream_w > 0 ? impl_->stream_w : 1280U;
+        uint32_t sh = impl_->stream_h > 0 ? impl_->stream_h : 480U;
+        int vx = (sw >= 1000U) ? 34 : 105;
+        int vy = (sw >= 1000U) ? (static_cast<int>(sh) - 84) : (static_cast<int>(sh) - 24);
+        if (vy < 16) vy = 16;
+
+        const char* env_vx = std::getenv("CARLINK_VR_TAP_X");
+        const char* env_vy = std::getenv("CARLINK_VR_TAP_Y");
+        if (env_vx && *env_vx) vx = std::atoi(env_vx);
+        if (env_vy && *env_vy) vy = std::atoi(env_vy);
+
+        std::vector<uint8_t> down_pb, up_pb;
+        pb_u32(down_pb, 1, 0); // ACTION_DOWN
+        pb_u32(down_pb, 2, static_cast<uint64_t>(vx));
+        pb_u32(down_pb, 3, static_cast<uint64_t>(vy));
+        pb_u32(up_pb, 1, 1);   // ACTION_UP
+        pb_u32(up_pb, 2, static_cast<uint64_t>(vx));
+        pb_u32(up_pb, 3, static_cast<uint64_t>(vy));
+
+        bool enc = false;
+        bool d_ok = impl_->send_touch_encrypted(kMsgTouchAction, down_pb, &enc);
+        ::usleep(45000);
+        bool u_ok = impl_->send_touch_encrypted(kMsgTouchAction, up_pb, &enc);
+        ok_tap = d_ok && u_ok;
+        std::printf("[CARLIFE-VR] Woke OPPO Car+ Xiaobu Voice Assistant: HardKey(231)=%s + OrbTap(%d,%d %s)=%s\n",
+                    ok_key ? "OK" : "FAIL", vx, vy, enc ? "AES" : "plain", ok_tap ? "OK" : "FAIL");
+    } else {
+        // Minimized in background: also send KEYCODE_SEARCH (84) fallback
+        send_hard_key(84);
+        std::printf("[CARLIFE-VR] Woke Voice Assistant in background (HardKey 231+84)\n");
+    }
+    return ok_key || ok_tap;
+}
+
+bool CarlifeHuServer::send_vr_mic_pcm(const uint8_t* pcm_s16le, size_t byte_len) {
+    if (!impl_->session_active || !pcm_s16le || byte_len == 0) return false;
+    const uint8_t* wire_ptr = pcm_s16le;
+    size_t wire_len         = byte_len;
+    std::vector<uint8_t> enc_buf;
+#ifdef CARLINK_USE_MBEDTLS
+    pthread_mutex_lock(&impl_->crypto_mu);
+    bool enc = impl_->cmd_encrypted && !impl_->aes_key.empty();
+    std::vector<uint8_t> k = impl_->aes_key;
+    pthread_mutex_unlock(&impl_->crypto_mu);
+    if (enc && aes_ecb_pkcs5_encrypt(k, pcm_s16le, byte_len, enc_buf) && !enc_buf.empty()) {
+        wire_ptr = enc_buf.data();
+        wire_len = enc_buf.size();
+    }
+#endif
+    return impl_->send_frame(CL_CH_VR, kMsgVrMicData, wire_ptr, wire_len);
 }
 
 bool CarlifeHuServer::self_test_crypto(std::string* out_report) {
