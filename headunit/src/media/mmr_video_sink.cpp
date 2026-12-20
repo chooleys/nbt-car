@@ -11,8 +11,13 @@
 #include <unistd.h>
 
 #ifdef __QNX_NBT_EVO__
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/stat.h>
 #endif
 
 namespace carlink {
@@ -57,6 +62,90 @@ struct MdevFormatPayload {
 };
 
 #ifdef __QNX_NBT_EVO__
+static const char* const kMmrExePath    = "/opt/conn/bin/carplay/mm-renderer";
+static const char* const kMmrMarkerFile = "/dev/shmem/nbt-carlink-mmr.pid";
+
+bool is_mmr_process_running() {
+    FILE* p = ::popen("pidin -F '%a %A' 2>/dev/null", "r");
+    if (!p) return false;
+    char line[512];
+    bool found = false;
+    while (std::fgets(line, sizeof(line), p)) {
+        if (std::strstr(line, "/carplay/mm-renderer") != nullptr) {
+            found = true;
+            break;
+        }
+    }
+    ::pclose(p);
+    return found;
+}
+
+// Launch stock BMW /opt/conn/bin/carplay/mm-renderer using exact Connectivity.cfg environment
+// when CarPlay is inactive / not coded, so IVA-HD hardware decoding works on ALL ID5/ID6 cars!
+bool ensure_mmr_service_spawned() {
+    struct stat st;
+    if (::stat(kMmrExePath, &st) != 0) {
+        std::fprintf(stderr, "[MMR-LAUNCH] %s not found on host\n", kMmrExePath);
+        return false;
+    }
+    if (is_mmr_process_running()) {
+        return true;
+    }
+
+    int null_fd = ::open("/dev/null", O_RDWR);
+    if (null_fd < 0) return false;
+    int fd_map[3] = { null_fd, null_fd, null_fd };
+
+    struct inheritance inh;
+    std::memset(&inh, 0, sizeof(inh));
+    inh.flags = SPAWN_SETSID | SPAWN_SETSIGDEF | SPAWN_SETSIGMASK | SPAWN_NOZOMBIE | SPAWN_EXPLICIT_SCHED;
+    sigfillset(&inh.sigdefault);
+    sigemptyset(&inh.sigmask);
+    inh.policy = SCHED_RR;
+    inh.param.sched_priority = 10;
+
+    char* const argv[] = {
+        const_cast<char*>(kMmrExePath),
+        const_cast<char*>("-f"),
+        const_cast<char*>("-vvvvvv"),
+        const_cast<char*>("-r"),
+        const_cast<char*>("/pps/services/multimedia/renderer"),
+        nullptr
+    };
+
+    const char* cur_path = std::getenv("PATH");
+    char path_env[512];
+    std::snprintf(path_env, sizeof(path_env), "PATH=%s",
+                  (cur_path && *cur_path) ? cur_path : "/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin");
+
+    char* const envp[] = {
+        const_cast<char*>("LD_LIBRARY_PATH=/opt/conn/lib/carplay:/opt/conn/lib/carplay/mmedia:/boot/lib:/lib:/usr/lib:/opt/os/lib:/opt/sys/lib:/opt/core/lib:/opt/car/lib:/lib/graphics/omap5430"),
+        const_cast<char*>("MM_RENDERER_CONFIG=/opt/conn/etc/carplay/mm-renderer.conf"),
+        const_cast<char*>("MM_PLAYLIST_CONFIG=/opt/conn/etc/carplay/mm-playlist.conf"),
+        const_cast<char*>("MM_INIT=/opt/conn/lib/carplay/mm"),
+        path_env,
+        nullptr
+    };
+
+    pid_t pid = spawn(kMmrExePath, 3, fd_map, &inh, argv, envp);
+    int err = errno;
+    ::close(null_fd);
+    if (pid < 0) {
+        std::fprintf(stderr, "[MMR-LAUNCH] spawn(%s) failed: errno=%d (%s)\n",
+                     kMmrExePath, err, std::strerror(err));
+        return false;
+    }
+
+    FILE* mf = std::fopen(kMmrMarkerFile, "w");
+    if (mf) {
+        std::fprintf(mf, "%d\n", static_cast<int>(pid));
+        std::fclose(mf);
+    }
+    std::printf("[MMR-LAUNCH] Started stock BMW IVA-HD mm-renderer (CarPlay-independent): pid=%d\n",
+                static_cast<int>(pid));
+    return true;
+}
+
 int mdev_send_timed(int coid, const iov_t* iov, int parts) {
     uint64_t timeout_ns = 1000000000ULL; // 1 s
     TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, nullptr, &timeout_ns, nullptr);
@@ -316,17 +405,48 @@ struct MmrVideoSink::Impl {
         ::usleep(50000);
     }
 
+    void* connect_with_autolaunch(const char** used_endpoint = nullptr) {
+        if (!mmr_connect) return nullptr;
+        void* c = mmr_connect(nullptr);
+        if (c) {
+            if (used_endpoint) *used_endpoint = "(default NULL)";
+            return c;
+        }
+        c = mmr_connect("/pps/services/multimedia/renderer");
+        if (c) {
+            if (used_endpoint) *used_endpoint = "/pps/services/multimedia/renderer";
+            return c;
+        }
+#ifdef __QNX_NBT_EVO__
+        if (ensure_mmr_service_spawned()) {
+            for (int i = 0; i < 24; ++i) {
+                ::usleep(250000);
+                c = mmr_connect(nullptr);
+                if (c) {
+                    if (used_endpoint) *used_endpoint = "(auto-spawned NULL)";
+                    return c;
+                }
+                c = mmr_connect("/pps/services/multimedia/renderer");
+                if (c) {
+                    if (used_endpoint) *used_endpoint = "(auto-spawned /pps)";
+                    return c;
+                }
+            }
+        }
+#endif
+        return nullptr;
+    }
+
     bool open_pipeline(uint32_t width, uint32_t height, uint32_t fps, bool reclaim_carplay, std::string* err_out) {
         if (!load_library()) {
             if (err_out) *err_out = "libmmrndclient.so not available";
             return false;
         }
         if (!conn) {
-            conn = mmr_connect(nullptr);
-            if (!conn) conn = mmr_connect("/pps/services/multimedia/renderer");
+            conn = connect_with_autolaunch(nullptr);
         }
         if (!conn) {
-            if (err_out) *err_out = "mmr_connect failed";
+            if (err_out) *err_out = "mmr_connect failed (even after auto-launching mm-renderer)";
             return false;
         }
 
@@ -711,11 +831,7 @@ bool MmrVideoSink::probe_mmr(std::string* out_report) {
         return false;
     }
     const char* endpoint = "(default NULL)";
-    void* conn = probe.mmr_connect(nullptr);
-    if (!conn) {
-        endpoint = "/pps/services/multimedia/renderer";
-        conn = probe.mmr_connect(endpoint);
-    }
+    void* conn = probe.connect_with_autolaunch(&endpoint);
     if (!conn) {
         if (out_report) {
             *out_report = "Loaded " + probe.loaded_mmr_path + " but mmr_connect() failed";

@@ -325,20 +325,42 @@ function InstallerScreen() {
     }
   };
 
+  const decodeBmwWfdHexPass = (rawText: string): string => {
+    const hex = rawText.replace(/[^0-9a-fA-F]/g, '');
+    if (hex.length < 16 || hex.length % 2 !== 0) return '';
+    const key = 'NBTEvo0715';
+    let out = '';
+    for (let i = 0; i < hex.length; i += 2) {
+      const b = parseInt(hex.slice(i, i + 2), 16);
+      const ch = b ^ key.charCodeAt((i / 2) % key.length);
+      if (ch < 0x20 || ch > 0x7e) return '';
+      out += String.fromCharCode(ch);
+    }
+    return out;
+  };
+
   const handleReadBmwWifiAp = async () => {
     setLoading(true);
     try {
       const cmd = `
+        echo "===WFD_PASS==="
+        for f in /var/opt/conn/WFDPass.conf /fs/sda1/opt/conn/WFDPass.conf; do
+          if [ -f "$f" ]; then cat "$f" 2>&1; echo ""; break; fi
+        done
+        echo "===IAP2_CFG==="
         for f in /var/opt/conn/carplay/iap2.cfg /fs/sda1/opt/conn/carplay/iap2.cfg /var/opt/conn/carplay/iap2_Wifi.cfg; do
           if [ -f "$f" ]; then cat "$f" 2>&1; break; fi
         done
       `;
       const res = await execOverEnet(sshCfg(), cmd);
-      const lines = (res.stdout || '').split('\n');
-      let ssid = '';
-      let pass = '';
+      const fullOut = res.stdout || '';
+      const wfdPart = fullOut.split('===WFD_PASS===')[1]?.split('===IAP2_CFG===')[0] || '';
+      const iap2Part = fullOut.split('===IAP2_CFG===')[1] || '';
+
+      let cpSsid = '';
+      let cpPass = '';
       let inWifi = false;
-      for (const raw of lines) {
+      for (const raw of iap2Part.split('\n')) {
         const l = raw.trim();
         if (l.startsWith('[')) {
           inWifi = /^\[wifi\]$/i.test(l);
@@ -349,19 +371,38 @@ function InstallerScreen() {
         if (idx < 0) continue;
         const k = l.slice(0, idx).trim();
         const v = l.slice(idx + 1).trim();
-        if (k === 'SSID') ssid = v;
-        if (k === 'Passphrase') pass = v;
+        if (k === 'SSID') cpSsid = v;
+        if (k === 'Passphrase') cpPass = v;
       }
-      if (ssid) {
-        setBmwWifiSsid(ssid);
-        setBmwWifiPass(pass);
-        appendLog(`已读取宝马 5GHz 热点：名称=${ssid} | 密码=${pass || '(无)'}`);
-        const sug = await saveBmwWifiSuggestion(ssid, pass);
+
+      const wfdPass = decodeBmwWfdHexPass(wfdPart);
+      // Derive DIRECT-03-BMWxxxxx from BMWxxxxx CarPlay if present
+      const vinMatch = cpSsid.match(/(BMW\d{5}|MINI\d{5}|SUPRA\d{5})/i);
+      const wfdSsid = vinMatch ? `DIRECT-03-${vinMatch[1].toUpperCase()}` : 'DIRECT-03-BMW';
+
+      if (wfdPass) {
+        setBmwWifiSsid(wfdSsid);
+        setBmwWifiPass(wfdPass);
+        appendLog(
+          `已解码宝马常驻直连热点（wfd0，无需 CarPlay）：名称=${wfdSsid} | 密码=${wfdPass}`
+        );
+        if (cpSsid) {
+          appendLog(`同时读到原车 CarPlay 热点（uap0）：名称=${cpSsid} | 密码=${cpPass || '(无)'}`);
+        }
+        const sug = await saveBmwWifiSuggestion(wfdSsid, wfdPass);
+        appendLog(sug.detail);
+        const st = await getAutoConnectStatus();
+        setAutoStatus(st);
+      } else if (cpSsid) {
+        setBmwWifiSsid(cpSsid);
+        setBmwWifiPass(cpPass);
+        appendLog(`已读取宝马 5GHz 热点：名称=${cpSsid} | 密码=${cpPass || '(无)'}`);
+        const sug = await saveBmwWifiSuggestion(cpSsid, cpPass);
         appendLog(sug.detail);
         const st = await getAutoConnectStatus();
         setAutoStatus(st);
       } else {
-        appendLog('未在车机 iap2.cfg 中找到 [WiFi] 热点配置，请先确保车机已开启 CarPlay/Wi-Fi 热点。');
+        appendLog('未在车机找到 WFDPass.conf 或 iap2.cfg 热点配置，请确认车机车载 WiFi 已开启。');
       }
     } catch (err: unknown) {
       appendLog(`读取宝马热点失败（请先连接车机 SSH）：${err instanceof Error ? err.message : String(err)}`);
