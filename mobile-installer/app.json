@@ -3,7 +3,7 @@
     "name": "宝马 CarLink 部署助手",
     "slug": "car",
     "owner": "chooley",
-    "version": "0.9.1",
+    "version": "0.9.2",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "scheme": "nbtcarlink",

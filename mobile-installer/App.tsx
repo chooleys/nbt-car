@@ -141,7 +141,7 @@ function InstallerScreen() {
   const [localPackages, setLocalPackages] = useState<LocalCachedPackage[]>([]);
   const [selectedLocalPkgPath, setSelectedLocalPkgPath] = useState('');
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v0.9.1）：ID6 菜单设置项全交互 + 自动拉起守护进程 + 真实宝马 IVA-HD 硬解 + 一键读取宝马 5GHz 热点密码！`,
+    `[${localTimeStr()}] 已就绪（v0.9.2）：修复 HmiMain3D 纯 C 24字节 ABI + 启动自动熔断保护 + 双节点(hu-omap/hu-jacinto)智能识别 + 宝马 5GHz 热点读取！`,
   ]);
 
   const appendLog = (line: string) => {
@@ -373,6 +373,14 @@ function InstallerScreen() {
   };
 
   const handleFlashLocalPackage = async (pkg: LocalCachedPackage) => {
+    if (pkg.tagName === 'v0.9.1' || pkg.fileName.includes('v0.9.1')) {
+      Alert.alert(
+        '已安全拦截问题版本 v0.9.1',
+        'v0.9.1 存在 ID6 插件描述符兼容性缺陷，已下架拦截。请删除该本地缓存包并刷入 v0.9.2 或更高版本！'
+      );
+      appendLog('已安全拦截刷入 v0.9.1，请改用 v0.9.2+ 安全版本。');
+      return;
+    }
     setLoading(true);
     try {
       await deployLocalBundleUri(pkg.localPath, `已下载离线包 ${pkg.tagName} (${pkg.assetName})`);
@@ -501,23 +509,51 @@ function InstallerScreen() {
       }
 
       if (disc.sshFound && disc.sshHost) {
-        setHost(disc.sshHost);
-        setPortText(String(disc.sshPort));
+        const candidates =
+          disc.sshCandidates && disc.sshCandidates.length > 0
+            ? disc.sshCandidates
+            : [
+                {
+                  host: disc.sshHost,
+                  port: disc.sshPort,
+                  banner: disc.sshBanner,
+                  interfaceName: disc.sshInterface,
+                },
+              ];
+
         appendLog(
-          `扫描成功！发现车机 SSH 服务：${disc.sshHost}:${disc.sshPort}（网卡 ${disc.sshInterface ?? disc.interfaceName}，标识 ${disc.sshBanner || 'SSH'}）`
+          `扫描成功！共发现 ${candidates.length} 个车机 SSH 节点：${candidates
+            .map((c) => `${c.host}:${c.port}`)
+            .join(', ')}`
         );
-        appendLog(
-          `正在尝试登录车机 SSH (${username}@${disc.sshHost}:${disc.sshPort}，认证模式：${privateKeyPath ? '私钥' : `密码(${password.length}字符)`})...`
-        );
-        const hu = await checkHeadUnitStatus(sshCfg(disc.sshHost, disc.sshPort));
-        setStatus(hu);
-        setConnected(true);
-        appendLog(`自动连接成功！节点：${hu.hostname} | ${hu.uname}`);
-        appendLog(
-          `共存检查：NBT-AAD(${hu.nbtAadBinary && hu.nbtAadPlugin ? '已安装，互不冲突' : '未安装'}) | ` +
-            `CarLink(${hu.carlinkBinary ? '已部署' : '未部署'}，服务${hu.carlinkRunning ? '运行中' : '未运行'})`
-        );
-        return;
+
+        let lastErr: unknown = null;
+        for (const cand of candidates) {
+          setHost(cand.host);
+          setPortText(String(cand.port));
+          appendLog(
+            `正在尝试登录节点 ${username}@${cand.host}:${cand.port}（网卡 ${cand.interfaceName ?? disc.interfaceName}，认证模式：${privateKeyPath ? '私钥' : `密码(${password.length}字符)`}）...`
+          );
+          try {
+            const hu = await checkHeadUnitStatus(sshCfg(cand.host, cand.port));
+            setStatus(hu);
+            setConnected(true);
+            appendLog(`自动连接成功！节点：${hu.hostname} (${cand.host}) | ${hu.uname}`);
+            appendLog(
+              `共存检查：NBT-AAD(${hu.nbtAadBinary && hu.nbtAadPlugin ? '已安装，互不冲突' : '未安装'}) | ` +
+                `CarLink(${hu.carlinkBinary ? '已部署' : '未部署'}，服务${hu.carlinkRunning ? '运行中' : '未运行'})`
+            );
+            return;
+          } catch (candErr: unknown) {
+            lastErr = candErr;
+            if (candidates.length > 1) {
+              appendLog(
+                `节点 ${cand.host}:${cand.port} 未通过认证（可能为网关协处理器 hu-jacinto），自动继续尝试下一个主机节点...`
+              );
+            }
+          }
+        }
+        throw lastErr ?? new Error('所有扫描到的 SSH 节点均未通过登录认证');
       }
 
       // 若发现了宝马网关（6801），但没扫到 22/31 端口
@@ -626,6 +662,8 @@ function InstallerScreen() {
       [ -d /opt/hmi/ID5/data/ro/Plugins/NbtCarlink ] && cp -Rp /opt/hmi/ID5/data/ro/Plugins/NbtCarlink /opt/nbt-carlink-backups/$TS/ 2>/dev/null || true
       [ -d /var/opt/carlink ] && cp -Rp /var/opt/carlink /var/opt/nbt-carlink-backups/$TS/ 2>/dev/null || true
       mkdir -p /opt/carlink /opt/hmi/ID5/data/ro/Plugins/NbtCarlink /var/opt/carlink
+      rm -f /opt/carlink/nbt-carlinkd /opt/carlink/pf_carlink /opt/carlink/app.disable /var/opt/carlink/hmi_boot_guard
+      rm -f /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/*
       cp -f /var/opt/carlink-stage/opt/carlink/* /opt/carlink/
       cp -f /var/opt/carlink-stage/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/* /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/
       if [ ! -f /var/opt/carlink/carlink.ini ] && [ -f /var/opt/carlink-stage/var/opt/carlink/carlink.ini ]; then

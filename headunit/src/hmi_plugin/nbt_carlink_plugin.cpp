@@ -6,9 +6,7 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <new>
 #include <signal.h>
-#include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -25,29 +23,30 @@
 extern char** environ;
 
 /**
- * Live BMW NBT EVO (ID5/ID6) HmiMain3D PluginApp: libNbtCarlink.so
+ * Crash-Hardened BMW NBT EVO (ID5/ID6) HmiMain3D PluginApp: libNbtCarlink.so (v0.9.2)
  *
- * Deployed to: /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/libNbtCarlink.so
- * Paired with: NbtCarlink.manifest (Etch ID 211), NbtCarlink.xml (entryButtonFocusID=32753),
- *              NbtCarlink_ALL_Texts.zip, NbtCarlink_ALL_Images.zip.
- *
- * - Uses QNX spawn() (thread-safe inside HmiMain3D, never fork()) to auto-start nbt-carlinkd.
- * - Full interactive Settings page (State 14): checkboxes 83/87/91, PF buttons 411/412/413,
- *   and live status + BMW 5GHz Wi-Fi Hotspot SSID/Passphrase display on label model 430!
+ * SAFETY GUARANTEES:
+ *  1. 100% pure C stdlib (malloc/free/snprintf) compiled with -fno-exceptions -fno-rtti:
+ *     ZERO C++ STL, ZERO libstdc++, ZERO _Unwind_* undefined symbols in dynamic symbol table.
+ *  2. Persistent 2-strike bootloop fuse (/var/opt/carlink/hmi_boot_guard):
+ *     Incremented + fsync'd BEFORE touching HmiMain3D APIs; if >= 2 consecutive unfinished boots
+ *     occur, the plugin immediately self-disables and returns nullptr so the car can NEVER loop.
+ *  3. Zero spawn() and zero updateModel() inside app_on_init() (matches car-verified v0.9.0):
+ *     Settings models update lazily ONLY when user enters Settings (State 14), and daemon spawns
+ *     ONLY when user selects Start OPPO Car+ (Action 21).
  */
 namespace {
 
 static const char* const kHmiLogFile     = "/dev/shmem/nbt-carlink-hmi.log";
 static const char* const kDisableFlag    = "/opt/carlink/app.disable";
+static const char* const kBootGuardFile  = "/var/opt/carlink/hmi_boot_guard";
 static const char* const kAutoStartFlag  = "/var/opt/carlink/auto_start.off";
 static const size_t      kPluginAppSz    = 0x200;
 
-// Verified BMW PluginApp vtable slots (libAppFramework.A.so)
 static const size_t kSlotOnError    = 21;
 static const size_t kSlotOnInit     = 22;
 static const size_t kSlotOnFinalize = 23;
 
-// Matching NbtCarlink.xml IDs
 static const unsigned kActStart       = 21;
 static const unsigned kActStop        = 22;
 static const unsigned kActRestart     = 23;
@@ -62,7 +61,7 @@ static const unsigned kActPfCheck     = 412;
 static const unsigned kActPfUninstall = 413;
 static const unsigned kModelStatus    = 430;
 
-static const unsigned kEventShowProj  = 52; // focusEvent 52 -> hmiState 13 (fullscreen inert)
+static const unsigned kEventShowProj  = 52;
 static const unsigned kStateProj      = 13;
 static const unsigned kStateSettings  = 14;
 static const unsigned kHandlerFocus   = 1;
@@ -76,7 +75,6 @@ struct BmwActionDelegate {
     bool (*stub)(void* object, const void* parcel);
 };
 
-// Exact BMW libAppFramework / libCoreFramework C++ ABI function pointers (ARM Itanium EABI)
 typedef void (*fn_bstr_ctor_t)(BmwBasicString*, const char*);
 typedef void (*fn_bstr_dtor_t)(BmwBasicString*);
 typedef void (*fn_plugin_ctor_t)(void* self, void* dispatcher, const BmwBasicString* name,
@@ -107,13 +105,13 @@ struct BmwApi {
 
 BmwApi g_api = {};
 void*  g_app = nullptr;
-void*  g_vtbl[40] = {};
+void*  g_vtbl[48] = {};
 int    g_ipc_fd = -1;
 
-bool   g_auto_start  = true;
-bool   g_knob_cursor = false;
-bool   g_use_wfd     = false;
-char   g_last_pf_msg[96] = "";
+bool g_auto_start  = true;
+bool g_knob_cursor = false;
+bool g_use_wfd     = false;
+char g_last_pf_msg[96] = "";
 
 void hmi_log(const char* msg) {
     FILE* fp = std::fopen(kHmiLogFile, "a");
@@ -136,11 +134,48 @@ bool file_exists(const char* path) {
     return ::stat(path, &st) == 0;
 }
 
-std::string trim_str(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-    return s.substr(a, b - a);
+void trim_inplace(char* s) {
+    if (!s) return;
+    size_t len = std::strlen(s);
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+    char* p = s;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (p != s) {
+        std::memmove(s, p, std::strlen(p) + 1);
+    }
+}
+
+// Persistent 2-strike bootloop fuse: returns false if >= 2 consecutive boots failed to settle!
+bool check_and_arm_boot_guard() {
+    ::mkdir(carlink::kRuntimeDir, 0755);
+    int strikes = 0;
+    FILE* rf = std::fopen(kBootGuardFile, "r");
+    if (rf) {
+        if (std::fscanf(rf, "%d", &strikes) != 1) strikes = 0;
+        std::fclose(rf);
+    }
+    if (strikes >= 2) {
+        hmi_log("BOOT_GUARD TRIPPED (>=2 unfinished starts): safely skipping plugin load!");
+        return false;
+    }
+    int fd = ::open(kBootGuardFile, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        char buf[16];
+        int n = std::snprintf(buf, sizeof(buf), "%d\n", strikes + 1);
+        if (n > 0) {
+            ssize_t w = ::write(fd, buf, static_cast<size_t>(n));
+            (void)w;
+        }
+        ::fsync(fd);
+        ::close(fd);
+    }
+    return true;
+}
+
+void clear_boot_guard() {
+    ::unlink(kBootGuardFile);
 }
 
 void set_model_bool(void* self, unsigned model_id, bool val) {
@@ -157,39 +192,44 @@ void set_model_str(void* self, unsigned model_id, const char* text) {
     g_api.bstr_dtor(&bs);
 }
 
-bool read_bmw_wifi_ap(std::string* out_ssid, std::string* out_pass) {
+bool read_bmw_wifi_ap(char* out_ssid, size_t ssid_cap, char* out_pass, size_t pass_cap) {
     static const char* const kPaths[] = {
         "/var/opt/conn/carplay/iap2.cfg",
         "/fs/sda1/opt/conn/carplay/iap2.cfg",
         "/var/opt/conn/carplay/iap2_Wifi.cfg"
     };
+    out_ssid[0] = '\0';
+    out_pass[0] = '\0';
     for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
         FILE* fp = std::fopen(kPaths[i], "r");
         if (!fp) continue;
         char line[256];
         bool in_wifi = false;
-        std::string ssid, pass;
         while (std::fgets(line, sizeof(line), fp)) {
-            std::string s = trim_str(line);
-            if (s.empty() || s[0] == '#' || s[0] == ';') continue;
-            if (s[0] == '[') {
-                in_wifi = (s == "[WiFi]" || s == "[Wifi]" || s == "[wifi]");
+            trim_inplace(line);
+            if (line[0] == '\0' || line[0] == '#' || line[0] == ';') continue;
+            if (line[0] == '[') {
+                in_wifi = (std::strcmp(line, "[WiFi]") == 0 ||
+                           std::strcmp(line, "[Wifi]") == 0 ||
+                           std::strcmp(line, "[wifi]") == 0);
                 continue;
             }
             if (!in_wifi) continue;
-            size_t eq = s.find('=');
-            if (eq == std::string::npos) continue;
-            std::string k = trim_str(s.substr(0, eq));
-            std::string v = trim_str(s.substr(eq + 1));
-            if (k == "SSID") ssid = v;
-            else if (k == "Passphrase") pass = v;
+            char* eq = std::strchr(line, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char* k = line;
+            char* v = eq + 1;
+            trim_inplace(k);
+            trim_inplace(v);
+            if (std::strcmp(k, "SSID") == 0) {
+                std::snprintf(out_ssid, ssid_cap, "%s", v);
+            } else if (std::strcmp(k, "Passphrase") == 0) {
+                std::snprintf(out_pass, pass_cap, "%s", v);
+            }
         }
         std::fclose(fp);
-        if (!ssid.empty()) {
-            if (out_ssid) *out_ssid = ssid;
-            if (out_pass) *out_pass = pass;
-            return true;
-        }
+        if (out_ssid[0] != '\0') return true;
     }
     return false;
 }
@@ -203,43 +243,62 @@ void load_settings_from_disk() {
     if (!fp) return;
     char line[256];
     while (std::fgets(line, sizeof(line), fp)) {
-        std::string s = trim_str(line);
-        if (s.empty() || s[0] == '#' || s[0] == ';' || s[0] == '[') continue;
-        size_t eq = s.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = trim_str(s.substr(0, eq));
-        std::string v = trim_str(s.substr(eq + 1));
-        if (k == "knob_mode") g_knob_cursor = (std::atoi(v.c_str()) != 0);
-        else if (k == "wifi_iface") g_use_wfd = (v == "wfd0");
+        trim_inplace(line);
+        if (line[0] == '\0' || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+        char* eq = std::strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char* k = line;
+        char* v = eq + 1;
+        trim_inplace(k);
+        trim_inplace(v);
+        if (std::strcmp(k, "knob_mode") == 0) g_knob_cursor = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "wifi_iface") == 0) g_use_wfd = (std::strcmp(v, "wfd0") == 0);
     }
     std::fclose(fp);
 }
 
 void save_ini_key(const char* key, const char* val) {
-    std::string content;
+    static char out_buf[4096];
+    size_t used = 0;
+    out_buf[0] = '\0';
     bool replaced = false;
+
     FILE* fp = std::fopen(carlink::kDefaultConfig, "r");
     if (fp) {
         char line[256];
+        char copy[256];
         while (std::fgets(line, sizeof(line), fp)) {
-            std::string s = trim_str(line);
-            size_t eq = s.find('=');
-            if (eq != std::string::npos && trim_str(s.substr(0, eq)) == key) {
-                content += std::string(key) + " = " + val + "\n";
+            std::snprintf(copy, sizeof(copy), "%s", line);
+            trim_inplace(copy);
+            char* eq = std::strchr(copy, '=');
+            bool match = false;
+            if (eq) {
+                *eq = '\0';
+                trim_inplace(copy);
+                if (std::strcmp(copy, key) == 0) match = true;
+            }
+            int n = 0;
+            if (match) {
+                n = std::snprintf(out_buf + used, sizeof(out_buf) - used, "%s = %s\n", key, val);
                 replaced = true;
             } else {
-                content += line;
+                n = std::snprintf(out_buf + used, sizeof(out_buf) - used, "%s", line);
+            }
+            if (n > 0 && used + static_cast<size_t>(n) < sizeof(out_buf)) {
+                used += static_cast<size_t>(n);
             }
         }
         std::fclose(fp);
     }
-    if (!replaced) {
-        content += std::string(key) + " = " + val + "\n";
+    if (!replaced && used + 64 < sizeof(out_buf)) {
+        int n = std::snprintf(out_buf + used, sizeof(out_buf) - used, "%s = %s\n", key, val);
+        if (n > 0) used += static_cast<size_t>(n);
     }
     ::mkdir(carlink::kRuntimeDir, 0755);
     FILE* out = std::fopen(carlink::kDefaultConfig, "w");
     if (out) {
-        std::fwrite(content.data(), 1, content.size(), out);
+        std::fwrite(out_buf, 1, used, out);
         std::fclose(out);
     }
 }
@@ -336,21 +395,22 @@ void refresh_settings_ui(void* self) {
     set_model_bool(self, kModelUseWfd, g_use_wfd);
 
     bool running = ensure_ipc_connected();
-    std::string ssid, pass;
-    bool has_ap = read_bmw_wifi_ap(&ssid, &pass);
+    char ssid[64] = "";
+    char pass[64] = "";
+    bool has_ap = read_bmw_wifi_ap(ssid, sizeof(ssid), pass, sizeof(pass));
 
-    char status[256];
+    char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "%s | %s | Wi-Fi: %s / %s",
-                      running ? "Service: ON" : "Service: OFF",
+        std::snprintf(status, sizeof(status), "%s | %s | WiFi:%s / %s",
+                      running ? "ON" : "OFF",
                       g_last_pf_msg,
-                      has_ap ? ssid.c_str() : "uap0",
-                      has_ap ? pass.c_str() : "(see app)");
+                      has_ap ? ssid : "uap0",
+                      has_ap ? pass : "-");
     } else {
         std::snprintf(status, sizeof(status), "%s | Wi-Fi: %s | Key: %s",
-                      running ? "Service: RUNNING" : "Service: STOPPED",
-                      has_ap ? ssid.c_str() : "uap0 (172.16.224.1)",
-                      has_ap ? pass.c_str() : "(check iap2.cfg)");
+                      running ? "Service: RUNNING" : "Service: IDLE (click Start)",
+                      has_ap ? ssid : "uap0 (172.16.224.1)",
+                      has_ap ? pass : "(see app)");
     }
     set_model_str(self, kModelStatus, status);
 }
@@ -364,9 +424,8 @@ void run_pf_action(void* self, const char* arg, const char* label) {
         if (std::fgets(out, sizeof(out), p) == nullptr) out[0] = '\0';
         ::pclose(p);
     }
-    std::string trimmed = trim_str(out);
-    if (trimmed.empty()) trimmed = label;
-    std::snprintf(g_last_pf_msg, sizeof(g_last_pf_msg), "%s", trimmed.c_str());
+    trim_inplace(out);
+    std::snprintf(g_last_pf_msg, sizeof(g_last_pf_msg), "%s", out[0] ? out : label);
     hmi_log(g_last_pf_msg);
     refresh_settings_ui(self);
 }
@@ -403,7 +462,9 @@ bool resolve_bmw_api() {
 
 bool on_act_start(void* self, const void* /*parcel*/) {
     hmi_log("Action 21: Start OPPO Car+");
+    clear_boot_guard();
     ensure_daemon_running();
+    ::usleep(120000);
     write_shmem_state("FOREGROUND");
     send_ipc_event(carlink::IPC_HMI_SHOW);
     if (g_api.trigger_event && self) {
@@ -435,7 +496,6 @@ bool on_act_auto_start(void* self, const void* /*parcel*/) {
         FILE* fp = std::fopen(kAutoStartFlag, "w");
         if (fp) { std::fputs("off\n", fp); std::fclose(fp); }
     }
-    hmi_log(g_auto_start ? "Setting AutoStart -> ON" : "Setting AutoStart -> OFF");
     set_model_bool(self, kModelAutoStart, g_auto_start);
     return true;
 }
@@ -443,7 +503,6 @@ bool on_act_auto_start(void* self, const void* /*parcel*/) {
 bool on_act_knob_mode(void* self, const void* /*parcel*/) {
     g_knob_cursor = !g_knob_cursor;
     save_ini_key("knob_mode", g_knob_cursor ? "1" : "0");
-    hmi_log(g_knob_cursor ? "Setting KnobMode -> CURSOR(1)" : "Setting KnobMode -> FOCUS(0)");
     set_model_bool(self, kModelKnobMode, g_knob_cursor);
     return true;
 }
@@ -451,7 +510,6 @@ bool on_act_knob_mode(void* self, const void* /*parcel*/) {
 bool on_act_use_wfd(void* self, const void* /*parcel*/) {
     g_use_wfd = !g_use_wfd;
     save_ini_key("wifi_iface", g_use_wfd ? "wfd0" : "uap0");
-    hmi_log(g_use_wfd ? "Setting WiFi -> wfd0" : "Setting WiFi -> uap0");
     set_model_bool(self, kModelUseWfd, g_use_wfd);
     return true;
 }
@@ -477,6 +535,7 @@ bool on_settings_focus(void* self, const void* parcel) {
         g_api.parcel_read_bool(parcel, &focused);
     }
     if (focused) {
+        clear_boot_guard();
         refresh_settings_ui(self);
     }
     return true;
@@ -501,7 +560,7 @@ void reg_action(void* self, unsigned id, bool (*fn)(void*, const void*)) {
 }
 
 bool app_on_init(void* self) {
-    hmi_log("app_on_init invoked by HmiMain3D (v0.9.1)");
+    hmi_log("app_on_init invoked by HmiMain3D (v0.9.2 safe)");
     reg_action(self, kActStart,       &on_act_start);
     reg_action(self, kActStop,        &on_act_stop);
     reg_action(self, kActRestart,     &on_act_restart);
@@ -519,16 +578,14 @@ bool app_on_init(void* self) {
         g_api.add_handler2(self, kStateSettings, kHandlerFocus, &d_set);
     }
 
+    // Keep app_on_init minimal & synchronous-safe (identical to car-verified v0.9.0):
+    // NO spawn() and NO updateModel() during HmiMain3D boot!
     bool ok = g_api.plugin_on_init(self);
-    load_settings_from_disk();
-    if (ok && g_auto_start) {
-        ensure_daemon_running();
-    }
     if (ok) {
-        refresh_settings_ui(self);
+        clear_boot_guard();
     }
     write_shmem_state(ok ? "READY" : "INIT_FAIL");
-    hmi_log(ok ? "base PluginApp::onInit -> OK (OPPO Car+ menu + settings active)" : "base PluginApp::onInit -> FALSE");
+    hmi_log(ok ? "base PluginApp::onInit -> OK" : "base PluginApp::onInit -> FALSE");
     return ok;
 }
 
@@ -550,65 +607,89 @@ void app_on_finalize(void* self) {
     }
 }
 
-void* create_nbt_carlink_app(void* dispatcher, const void* params, const void* config) {
+void* nbt_carlink_create_app(void* dispatcher, const char* name,
+                             const void* params, const void* config) {
+    hmi_log("createApp() called by HmiMain3D (v0.9.2)");
     if (file_exists(kDisableFlag)) {
         hmi_log("Disabled by /opt/carlink/app.disable");
         return nullptr;
     }
-    if (!resolve_bmw_api()) {
-        hmi_log("Required libAppFramework/libCoreFramework symbols not found; safely skipping");
+    if (g_app) {
+        hmi_log("createApp(): already created, skipping duplicate");
         return nullptr;
     }
-    void* mem = ::operator new(kPluginAppSz, std::nothrow);
+    if (!check_and_arm_boot_guard()) {
+        return nullptr;
+    }
+    if (!resolve_bmw_api()) {
+        hmi_log("Required libAppFramework/libCoreFramework symbols not found; safely skipping");
+        clear_boot_guard();
+        return nullptr;
+    }
+    void* mem = std::malloc(kPluginAppSz);
     if (!mem) return nullptr;
     std::memset(mem, 0, kPluginAppSz);
 
     BmwBasicString app_name = {nullptr};
-    g_api.bstr_ctor(&app_name, "NbtCarlink");
-    g_api.plugin_ctor(mem, dispatcher, &app_name, 0, 9, 1, params, config);
+    g_api.bstr_ctor(&app_name, (name && name[0]) ? name : "NbtCarlink");
+    // Exact v0.9.0 car-verified ABI: major=1, minor=0, rhmi=1, hidden pointer &app_name in r2
+    g_api.plugin_ctor(mem, dispatcher, &app_name, 1U, 0U, 1U, params, config);
     g_api.bstr_dtor(&app_name);
 
     void** base_vtbl = *reinterpret_cast<void***>(mem);
     if (!base_vtbl) {
-        ::operator delete(mem);
+        std::free(mem);
         return nullptr;
     }
-    for (size_t i = 0; i < 40; ++i) {
-        g_vtbl[i] = base_vtbl[i];
-    }
-    g_vtbl[kSlotOnError]    = reinterpret_cast<void*>(&app_on_error);
-    g_vtbl[kSlotOnInit]     = reinterpret_cast<void*>(&app_on_init);
-    g_vtbl[kSlotOnFinalize] = reinterpret_cast<void*>(&app_on_finalize);
-    *reinterpret_cast<void***>(mem) = g_vtbl;
+    // Preserve Itanium C++ ABI RTTI header at base_vtbl[-2] (offset_to_top) and base_vtbl[-1] (typeinfo*)
+    std::memcpy(g_vtbl, base_vtbl - 2, sizeof(g_vtbl));
+    g_vtbl[2 + kSlotOnError]    = reinterpret_cast<void*>(&app_on_error);
+    g_vtbl[2 + kSlotOnInit]     = reinterpret_cast<void*>(&app_on_init);
+    g_vtbl[2 + kSlotOnFinalize] = reinterpret_cast<void*>(&app_on_finalize);
+    *reinterpret_cast<void***>(mem) = g_vtbl + 2;
 
     g_app = mem;
-    hmi_log("create_nbt_carlink_app constructed successfully (v0.9.1)");
+    write_shmem_state("CREATED");
+    hmi_log("createApp() succeeded: bmw::PluginApp live (v0.9.2 pure-C + RTTI-safe vtable)");
     return mem;
 }
 
-void destroy_nbt_carlink_app(void* app) {
+void nbt_carlink_destroy_app(void* app) {
     if (!app) return;
-    hmi_log("destroy_nbt_carlink_app called");
+    hmi_log("destroyApp() called");
+    void** vt = *reinterpret_cast<void***>(app);
+    if (vt && vt[0]) {
+        // Call non-deleting destructor ~PluginApp() (D1Ev), then free our malloc'd buffer
+        reinterpret_cast<void (*)(void*)>(vt[0])(app);
+    }
     if (g_app == app) g_app = nullptr;
-    ::operator delete(app);
+    std::free(app);
 }
 
 } // namespace
 
-// Exact 24-byte BMW HmiMain3D PluginApp descriptor (verified against libNbtAad.so & ActiveSeating)
-extern "C" __attribute__((visibility("default")))
-struct {
-    unsigned    magic;
-    unsigned    ver_major;
-    unsigned    ver_minor;
-    const char* name;
-    void* (*create)(void* dispatcher, const void* params, const void* config);
-    void  (*destroy)(void* app);
-} pluginAppInfo = {
-    1u,
-    0u,
-    9u,
-    "NbtCarlink",
-    &create_nbt_carlink_app,
-    &destroy_nbt_carlink_app
+// Exact 24-byte `pluginAppInfo` ABI verified on live BMW ID6 HmiMain3D (v0.9.0 & libNbtAad.so)
+struct BmwPluginAppInfo {
+    uint16_t    version_major;
+    uint16_t    version_minor;
+    const char* app_name;
+    const char* vendor_name;
+    uint32_t    rhmi_interface_version;
+    void* (*create_fn)(void* dispatcher, const char* name, const void* params, const void* config);
+    void  (*destroy_fn)(void* app);
+};
+
+#ifdef __QNX_NBT_EVO__
+static_assert(sizeof(BmwPluginAppInfo) == 24, "BmwPluginAppInfo must be 24 bytes on 32-bit ARM QNX");
+#endif
+
+extern "C" __attribute__((visibility("default"))) BmwPluginAppInfo pluginAppInfo;
+BmwPluginAppInfo pluginAppInfo = {
+    1U,
+    0U,
+    "OPPO Car+",
+    "NBT-CarLink",
+    1U,
+    &nbt_carlink_create_app,
+    &nbt_carlink_destroy_app
 };

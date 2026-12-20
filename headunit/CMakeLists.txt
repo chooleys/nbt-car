@@ -79,8 +79,8 @@ set_target_properties(NbtCarlink PROPERTIES
 
 if(CARLINK_TARGET_QNX)
     target_compile_definitions(NbtCarlink PRIVATE __QNX_NBT_EVO__=1)
-    target_compile_options(NbtCarlink PRIVATE -fvisibility=hidden)
-    # QNX 6.5 ldqnx.so.2 safe DSO flags: zero DT_NEEDED libstdc++.so.6 mismatch, zero leaked ABI symbols
+    target_compile_options(NbtCarlink PRIVATE -fvisibility=hidden -fno-exceptions -fno-rtti)
+    # -static-libstdc++ with zero C++ usage pulls 0 bytes from libstdc++.a and eliminates DT_NEEDED libstdc++.so.6
     target_link_options(NbtCarlink PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,-z,nodelete)
     target_link_libraries(NbtCarlink PRIVATE socket)
 endif()

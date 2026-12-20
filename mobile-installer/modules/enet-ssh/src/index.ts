@@ -6,6 +6,13 @@ export interface EnetProbeResult {
   ipv4Addresses: string[];
 }
 
+export interface SshCandidateEndpoint {
+  host: string;
+  port: number;
+  banner: string;
+  interfaceName: string | null;
+}
+
 export interface HeadUnitDiscoveryResult {
   ethernetConnected: boolean;
   interfaceName: string | null;
@@ -19,6 +26,7 @@ export interface HeadUnitDiscoveryResult {
   sshPort: number;
   sshBanner: string;
   sshInterface: string | null;
+  sshCandidates?: SshCandidateEndpoint[];
 }
 
 export interface SshConfig {

@@ -1,5 +1,5 @@
 {
-  "version": "0.9.1-id6-universal",
+  "version": "0.9.2-id6-universal",
   "target": "qnx650-armv7le-hu-omap",
   "compiled": true,
   "mbedtls": "ON",
