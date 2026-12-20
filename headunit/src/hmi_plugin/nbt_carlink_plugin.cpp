@@ -194,6 +194,48 @@ void set_model_str(void* self, unsigned model_id, const char* text) {
     g_api.bstr_dtor(&bs);
 }
 
+bool read_bmw_wfd_pass(char* out_pass, size_t pass_cap) {
+    static const char* const kKey = "NBTEvo0715";
+    static const char* const kPaths[] = {
+        "/var/opt/conn/WFDPass.conf",
+        "/fs/sda1/opt/conn/WFDPass.conf"
+    };
+    out_pass[0] = '\0';
+    for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
+        FILE* fp = std::fopen(kPaths[i], "rb");
+        if (!fp) continue;
+        char raw[256];
+        size_t n = std::fread(raw, 1, sizeof(raw) - 1, fp);
+        std::fclose(fp);
+        raw[n] = '\0';
+        char hex[256];
+        size_t hlen = 0;
+        for (size_t j = 0; j < n && hlen + 1 < sizeof(hex); ++j) {
+            unsigned char c = static_cast<unsigned char>(raw[j]);
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                hex[hlen++] = static_cast<char>(c);
+            }
+        }
+        if (hlen >= 16 && (hlen % 2) == 0 && (hlen / 2) < pass_cap) {
+            bool ok = true;
+            size_t out_len = hlen / 2;
+            for (size_t j = 0; j < out_len; ++j) {
+                char hi = hex[j * 2], lo = hex[j * 2 + 1];
+                int hv = (hi <= '9') ? (hi - '0') : ((hi >= 'a') ? (hi - 'a' + 10) : (hi - 'A' + 10));
+                int lv = (lo <= '9') ? (lo - '0') : ((lo >= 'a') ? (lo - 'a' + 10) : (lo - 'A' + 10));
+                char dec = static_cast<char>(((hv << 4) | lv) ^ static_cast<unsigned char>(kKey[j % 10]));
+                if (dec < 0x20 || dec > 0x7e) { ok = false; break; }
+                out_pass[j] = dec;
+            }
+            if (ok) {
+                out_pass[out_len] = '\0';
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool read_bmw_wifi_ap(char* out_ssid, size_t ssid_cap, char* out_pass, size_t pass_cap) {
     static const char* const kPaths[] = {
         "/var/opt/conn/carplay/iap2.cfg",
@@ -431,21 +473,26 @@ void refresh_settings_ui(void* self) {
     set_model_bool(self, kModelUseWfd, g_use_wfd);
 
     bool running = ensure_ipc_connected();
+    char wfd_pass[64] = "";
+    bool has_wfd = read_bmw_wfd_pass(wfd_pass, sizeof(wfd_pass));
     char ssid[64] = "";
     char pass[64] = "";
     bool has_ap = read_bmw_wifi_ap(ssid, sizeof(ssid), pass, sizeof(pass));
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "%s | %s | WiFi:%s / %s",
+        std::snprintf(status, sizeof(status), "%s | %s | WFD Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
-                      has_ap ? ssid : "uap0",
-                      has_ap ? pass : "-");
+                      has_wfd ? wfd_pass : (has_ap ? pass : "-"));
+    } else if (has_wfd) {
+        std::snprintf(status, sizeof(status), "%s | DIRECT-03 Key: %s (wfd0)",
+                      running ? "Service: RUNNING" : "Service: IDLE",
+                      wfd_pass);
     } else {
         std::snprintf(status, sizeof(status), "%s | Wi-Fi: %s | Key: %s",
-                      running ? "Service: RUNNING" : "Service: IDLE (click Start)",
-                      has_ap ? ssid : "uap0 (172.16.224.1)",
+                      running ? "Service: RUNNING" : "Service: IDLE",
+                      has_ap ? ssid : "uap0/wfd0",
                       has_ap ? pass : "(see app)");
     }
     set_model_str(self, kModelStatus, status);

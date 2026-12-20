@@ -138,6 +138,63 @@ void print_ble_preview(const carlink::DaemonConfig& cfg) {
                 cfg.device_name);
 }
 
+void print_wfd_wifi_credentials() {
+    static const char* const kKey = "NBTEvo0715";
+    static const size_t kKeyLen   = 10;
+    static const char* const kPaths[] = {
+        "/var/opt/conn/WFDPass.conf",
+        "/fs/sda1/opt/conn/WFDPass.conf"
+    };
+
+    char wfd_pass[64] = "";
+    const char* used_path = "";
+    for (size_t p = 0; p < sizeof(kPaths) / sizeof(kPaths[0]); ++p) {
+        FILE* fp = std::fopen(kPaths[p], "rb");
+        if (!fp) continue;
+        char raw[256];
+        size_t n = std::fread(raw, 1, sizeof(raw) - 1, fp);
+        std::fclose(fp);
+        raw[n] = '\0';
+
+        char hex[256];
+        size_t hlen = 0;
+        for (size_t i = 0; i < n && hlen + 1 < sizeof(hex); ++i) {
+            unsigned char c = static_cast<unsigned char>(raw[i]);
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                hex[hlen++] = static_cast<char>(c);
+            }
+        }
+        if (hlen >= 16 && (hlen % 2) == 0 && (hlen / 2) < sizeof(wfd_pass)) {
+            bool ok = true;
+            size_t out_len = hlen / 2;
+            for (size_t i = 0; i < out_len; ++i) {
+                auto hval = [](char ch) -> int {
+                    if (ch >= '0' && ch <= '9') return ch - '0';
+                    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                    return 0;
+                };
+                unsigned char b = static_cast<unsigned char>((hval(hex[i * 2]) << 4) | hval(hex[i * 2 + 1]));
+                char dec = static_cast<char>(b ^ static_cast<unsigned char>(kKey[i % kKeyLen]));
+                if (dec < 0x20 || dec > 0x7e) { ok = false; break; }
+                wfd_pass[i] = dec;
+            }
+            if (ok) {
+                wfd_pass[out_len] = '\0';
+                used_path = kPaths[p];
+                break;
+            }
+        }
+    }
+
+    if (wfd_pass[0] != '\0') {
+        std::printf("[WFD-WIFI] Always-on DIRECT-03-BMWxxxxx (wfd0 172.16.222.1) WPA2 Passphrase=%s (from %s)\n",
+                    wfd_pass, used_path);
+    } else {
+        std::printf("[WFD-WIFI] WFDPass.conf not found or unreadable\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -154,7 +211,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.0-id6-universal (QNX 6.5.0 armv7 | CarLife+AutoConnect+Beacon17239+IVA-HD+OEMIcon)\n");
+            std::printf("nbt-carlinkd 1.0.1-id6-universal (QNX 6.5.0 armv7 | CarLife+AutoMMR+WFDDirect+Beacon17239+OEMIcon)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-mmr") == 0) {
             std::string report;
@@ -200,8 +257,9 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.1-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
+    print_wfd_wifi_credentials();
     print_ble_preview(cfg);
 
     int ipc_listen_fd   = carlink::create_ipc_listen_fd(sock_path);

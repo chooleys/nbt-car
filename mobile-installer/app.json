@@ -3,7 +3,7 @@
     "name": "宝马 CarLife+ 部署助手",
     "slug": "car",
     "owner": "chooley",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "scheme": "nbtcarlink",
