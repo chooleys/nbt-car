@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 0.9.2-id6-universal (QNX 6.5.0 armv7 | CarLife+7Ch+mdevpush-IVA-HD+Layer1283+SafePlugin)\n");
+            std::printf("nbt-carlinkd 1.0.0-id6-universal (QNX 6.5.0 armv7 | CarLife+AutoConnect+Beacon17239+IVA-HD+OEMIcon)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-mmr") == 0) {
             std::string report;
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v0.9.2-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_ble_preview(cfg);
 
@@ -286,15 +286,17 @@ int main(int argc, char** argv) {
     carlink::protocol::UsbCarlinkManager usb_mgr(cfg, usb_cbs);
     usb_mgr.start();
 
-    // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (OPPO Car+ com.oplus.ocar)
+    // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (Auto-Connect + Beacon :17239)
     carlink::protocol::CarlifeHuCallbacks carlife_cbs;
     carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &rvc_preempted, &hmi_foreground](
                                        carlink::SessionState st, const std::string& info) {
         session_state = st;
         push_hmi_status(hmi_fd, st, info);
         if (st == carlink::STATE_STREAMING) {
+            // Auto-present fullscreen CarLife+ as soon as phone starts streaming (hands-free experience!)
+            hmi_foreground = true;
             video_renderer.ensure_mmr_connected();
-            if (!rvc_preempted && (hmi_foreground || hmi_fd < 0)) {
+            if (!rvc_preempted) {
                 video_renderer.set_visible(true);
             }
         } else if (st == carlink::STATE_IDLE) {

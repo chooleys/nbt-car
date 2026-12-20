@@ -141,6 +141,24 @@ export interface VendorLaunchResult {
   detail: string;
 }
 
+export interface AutoConnectStatus {
+  enabled: boolean;
+  serviceRunning: boolean;
+  lastEvent: string;
+  savedSsid: string;
+  savedPass: string;
+  overlayGranted: boolean;
+  batteryUnrestricted: boolean;
+  bluetoothGranted: boolean;
+  notificationGranted: boolean;
+}
+
+export interface WifiSuggestionResult {
+  saved: boolean;
+  suggestionRegistered?: boolean;
+  detail: string;
+}
+
 export interface GitHubReleaseAsset {
   id: number;
   name: string;
@@ -178,6 +196,11 @@ interface EnetSshNativeModule {
   startCarLifeWirelessBridge(huIp: string, killFirst: boolean): Promise<CarLifeBridgeStartResult>;
   stopCarLifeWirelessBridge(): Promise<{ stopped: boolean; detail: string }>;
   launchVendorCarAppOnly(killFirst: boolean): Promise<VendorLaunchResult>;
+  getAutoConnectStatus(): Promise<AutoConnectStatus>;
+  setAutoConnectEnabled(enabled: boolean, preferredHuIp: string): Promise<AutoConnectStatus>;
+  saveBmwWifiSuggestion(ssid: string, passphrase: string): Promise<WifiSuggestionResult>;
+  requestOverlayPermission(): Promise<boolean>;
+  requestBatteryExemption(): Promise<boolean>;
   fetchGitHubReleases(): Promise<GitHubReleaseItem[]>;
   downloadGitHubReleaseAsset(
     tagName: string,
@@ -298,6 +321,32 @@ export function stopCarLifeWirelessBridge(): Promise<{ stopped: boolean; detail:
 
 export function launchVendorCarAppOnly(killFirst = false): Promise<VendorLaunchResult> {
   return ensureModule().launchVendorCarAppOnly(killFirst);
+}
+
+export function getAutoConnectStatus(): Promise<AutoConnectStatus> {
+  return ensureModule().getAutoConnectStatus();
+}
+
+export function setAutoConnectEnabled(
+  enabled: boolean,
+  preferredHuIp = ''
+): Promise<AutoConnectStatus> {
+  return ensureModule().setAutoConnectEnabled(enabled, preferredHuIp);
+}
+
+export function saveBmwWifiSuggestion(
+  ssid: string,
+  passphrase: string
+): Promise<WifiSuggestionResult> {
+  return ensureModule().saveBmwWifiSuggestion(ssid, passphrase);
+}
+
+export function requestOverlayPermission(): Promise<boolean> {
+  return ensureModule().requestOverlayPermission();
+}
+
+export function requestBatteryExemption(): Promise<boolean> {
+  return ensureModule().requestBatteryExemption();
 }
 
 export function fetchGitHubReleases(): Promise<GitHubReleaseItem[]> {

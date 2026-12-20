@@ -9,7 +9,7 @@
     - Image IDs 56001/56002 (distinct from NBT-AAD's 55001/55002)
 -->
 <pluginApps>
-  <pluginApp applicationType="Custom" applicationWeight="201" entryButtonFocusID="32753" insertAfterFocusID="2270" insertStateID="20" text="OPPO Car+">
+  <pluginApp applicationType="Custom" applicationWeight="201" entryButtonFocusID="32753" insertAfterFocusID="2270" insertStateID="20" text="CarLife+">
     <comment/>
     <entryButton action="5" id="1" model="3" imageModel="4" previewModel="13">
       <properties/>
@@ -64,10 +64,10 @@
       <focusEvent id="53" target="10"/>
     </events>
     <hmiStates>
-      <!-- State 10: Main CarLink menu -->
-      <hmiState id="10" text="OPPO Car+" textModel="3">
+      <!-- State 10: Main CarLife+ menu -->
+      <hmiState id="10" text="CarLife+" textModel="3">
         <components>
-          <button action="21" id="61" model="31" text="Start OPPO Car+"/>
+          <button action="21" id="61" model="31" text="Start CarLife+"/>
           <button action="22" id="62" model="32" text="Force Stop"/>
           <button action="23" id="63" model="33" text="Restart"/>
           <separator id="66"/>
@@ -77,7 +77,7 @@
       </hmiState>
 
       <!-- State 11: Home menu preview card -->
-      <hmiState id="11" text="OPPO Car+" textModel="3">
+      <hmiState id="11" text="CarLife+" textModel="3">
         <components>
           <image id="70" model="12">
             <properties>
@@ -108,7 +108,7 @@
       <!-- State 13: Inert projection screen-exclusivity state.
            While OPPO Car+ is active on screen, ID6 sits on this non-selectable state so
            iDrive rotary turns/pushes/tilts never click underlying native menus. -->
-      <hmiState id="13" parentId="10" text="OPPO Car+" textModel="3">
+      <hmiState id="13" parentId="10" text="CarLife+" textModel="3">
         <components>
           <image id="71" model="12">
             <properties>

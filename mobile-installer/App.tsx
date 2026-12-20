@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Modal,
+  PermissionsAndroid,
   Platform,
   ScrollView,
   StatusBar as RNStatusBar,
@@ -24,17 +26,23 @@ import {
   execOverEnet,
   extractBundledPayload,
   fetchGitHubReleases,
+  getAutoConnectStatus,
   getBundledPayloadInfo,
   getCarLifeBridgeStatus,
   getOrCreateAppSshKey,
   launchVendorCarAppOnly,
   listLocalPackages,
   openNetworkSettings,
+  requestBatteryExemption,
+  requestOverlayPermission,
+  saveBmwWifiSuggestion,
+  setAutoConnectEnabled,
   startCarLifeWirelessBridge,
   stopCarLifeWirelessBridge,
   uploadBundleFilesOverEnet,
   uploadFileOverEnet,
   writeCacheTextFile,
+  AutoConnectStatus,
   BundledPayloadInfo,
   CarLifeBridgeStatus,
   GitHubReleaseAsset,
@@ -134,6 +142,7 @@ function InstallerScreen() {
   const [bridgeStatus, setBridgeStatus] = useState<CarLifeBridgeStatus | null>(null);
   const [bmwWifiSsid, setBmwWifiSsid] = useState('');
   const [bmwWifiPass, setBmwWifiPass] = useState('');
+  const [autoStatus, setAutoStatus] = useState<AutoConnectStatus | null>(null);
   const lastBridgeDetailRef = useRef('');
   const [fetchingReleases, setFetchingReleases] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState('');
@@ -141,7 +150,7 @@ function InstallerScreen() {
   const [localPackages, setLocalPackages] = useState<LocalCachedPackage[]>([]);
   const [selectedLocalPkgPath, setSelectedLocalPkgPath] = useState('');
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v0.9.2）：修复 HmiMain3D 纯 C 24字节 ABI + 启动自动熔断保护 + 双节点(hu-omap/hu-jacinto)智能识别 + 宝马 5GHz 热点读取！`,
+    `[${localTimeStr()}] 已就绪（v1.0.0）：中控屏原厂风格 CarLife+ 图标 + 车机开机自启自动上屏 + 手机上车无感自动连接守护！`,
   ]);
 
   const appendLog = (line: string) => {
@@ -187,10 +196,28 @@ function InstallerScreen() {
       .then((st) => {
         setBridgeStatus(st);
         appendLog(
-          `手机车联检测：${st.vendorName}${st.vendorVersion ? ` (${st.vendorVersion})` : ''} | 车联组件：${st.carlifeComponent}${st.wifiIp ? ` | 当前Wi-Fi：${st.wifiIp}` : ''}`
+          `手机车联检测：${st.vendorName}${st.vendorVersion ? ` (${st.vendorVersion})` : ''} | CarLife+组件：${st.carlifeComponent}${st.wifiIp ? ` | 当前Wi-Fi：${st.wifiIp}` : ''}`
         );
       })
       .catch(() => {});
+
+    getAutoConnectStatus()
+      .then((as) => {
+        setAutoStatus(as);
+        if (as.savedSsid) setBmwWifiSsid(as.savedSsid);
+        if (as.savedPass) setBmwWifiPass(as.savedPass);
+        if (as.enabled && !as.serviceRunning) {
+          void setAutoConnectEnabled(true, '').then(setAutoStatus).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        getAutoConnectStatus().then(setAutoStatus).catch(() => {});
+        getCarLifeBridgeStatus().then(setBridgeStatus).catch(() => {});
+      }
+    });
 
     listLocalPackages()
       .then((list) => {
@@ -211,24 +238,92 @@ function InstallerScreen() {
         }
       })
       .catch(() => {});
+
+    return () => {
+      appStateSub.remove();
+    };
   }, []);
 
-  // 当无线投屏桥接处于运行中时，每 1.5 秒刷新一次通道与视频流量状态，并将状态变化同步写入运行日志
+  // 当无线投屏或自动连接守护处于激活态时，每 2 秒同步一次状态与通道流量
   useEffect(() => {
-    if (!bridgeStatus?.running) return;
+    if (!bridgeStatus?.running && !autoStatus?.serviceRunning) return;
     const timer = setInterval(() => {
       getCarLifeBridgeStatus()
         .then((st) => {
           setBridgeStatus(st);
           if (st.detail && st.detail !== lastBridgeDetailRef.current) {
             lastBridgeDetailRef.current = st.detail;
-            appendLog(`[无线桥接] ${st.detail}`);
+            appendLog(`[CarLife+无线] ${st.detail}`);
           }
         })
         .catch(() => {});
-    }, 1500);
+      getAutoConnectStatus()
+        .then(setAutoStatus)
+        .catch(() => {});
+    }, 2000);
     return () => clearInterval(timer);
-  }, [bridgeStatus?.running]);
+  }, [bridgeStatus?.running, autoStatus?.serviceRunning]);
+
+  const handleToggleAutoConnect = async () => {
+    try {
+      const next = !(autoStatus?.enabled ?? false);
+      if (next && Platform.OS === 'android') {
+        await requestAutoRuntimePerms();
+      }
+      const st = await setAutoConnectEnabled(next, wirelessHuIp.trim());
+      setAutoStatus(st);
+      appendLog(
+        next
+          ? '已开启「上车自动连接 CarLife+」常驻守护！上车连入宝马热点或蓝牙后将自动全屏投屏。'
+          : '已关闭上车自动连接守护。'
+      );
+      if (next && (!st.overlayGranted || !st.batteryUnrestricted)) {
+        Alert.alert(
+          '建议开启后台无感拉起权限',
+          '为确保手机锁屏或在后台时也能上车自动拉起 CarLife+，请点下方「悬浮窗后台拉起」与「电池无限制」完成一次性授权。'
+        );
+      }
+    } catch (err: unknown) {
+      appendLog(`切换自动连接守护失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const requestAutoRuntimePerms = async () => {
+    if (Platform.OS !== 'android') return;
+    try {
+      const perms: Array<Parameters<typeof PermissionsAndroid.request>[0]> = [];
+      if (Number(Platform.Version) >= 31) {
+        perms.push('android.permission.BLUETOOTH_CONNECT' as Parameters<typeof PermissionsAndroid.request>[0]);
+      }
+      if (Number(Platform.Version) >= 33) {
+        perms.push('android.permission.POST_NOTIFICATIONS' as Parameters<typeof PermissionsAndroid.request>[0]);
+      }
+      if (perms.length > 0) {
+        await PermissionsAndroid.requestMultiple(perms);
+      }
+      const st = await getAutoConnectStatus();
+      setAutoStatus(st);
+    } catch {
+      // Ignore if ROM skips runtime dialog
+    }
+  };
+
+  const handleRegisterWifiAutoJoin = async (ssidArg?: string, passArg?: string) => {
+    const s = (ssidArg ?? bmwWifiSsid).trim();
+    const p = (passArg ?? bmwWifiPass).trim();
+    if (!s) {
+      Alert.alert('请先读取或填写宝马热点', '可连接车机 SSH 点「读取宝马热点」，或手动输入车机 5GHz Wi-Fi 名称与密码后再注册。');
+      return;
+    }
+    try {
+      const res = await saveBmwWifiSuggestion(s, p);
+      appendLog(res.detail);
+      const st = await getAutoConnectStatus();
+      setAutoStatus(st);
+    } catch (err: unknown) {
+      appendLog(`注册自动连热点失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const handleReadBmwWifiAp = async () => {
     setLoading(true);
@@ -260,7 +355,11 @@ function InstallerScreen() {
       if (ssid) {
         setBmwWifiSsid(ssid);
         setBmwWifiPass(pass);
-        appendLog(`已读取宝马 5GHz 热点：名称=${ssid} | 密码=${pass || '(无)'}（手机 Wi-Fi 连上此热点即可无线投屏）`);
+        appendLog(`已读取宝马 5GHz 热点：名称=${ssid} | 密码=${pass || '(无)'}`);
+        const sug = await saveBmwWifiSuggestion(ssid, pass);
+        appendLog(sug.detail);
+        const st = await getAutoConnectStatus();
+        setAutoStatus(st);
       } else {
         appendLog('未在车机 iap2.cfg 中找到 [WiFi] 热点配置，请先确保车机已开启 CarPlay/Wi-Fi 热点。');
       }
@@ -716,7 +815,7 @@ function InstallerScreen() {
         appendLog(`守护进程状态：${procLine.replace('DAEMON_PROC=', '') || '未检测到常驻进程'}`);
       }
       if (daemonLog) appendLog(`守护进程启动日志：\n${daemonLog}`);
-      appendLog('如需立即点亮中控屏「OPPO Car+」菜单图标，请点「重启车机」→「仅重启界面」。');
+      appendLog('如需立即刷新中控屏「CarLife+」原厂风格菜单图标，请点「重启车机」→「仅重启界面」。');
     } else {
       appendLog(`部署返回异常（退出码 ${res.exitStatus}）：${res.stderr || res.stdout}`);
     }
@@ -1019,21 +1118,25 @@ function InstallerScreen() {
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.title}>宝马 CarLink 部署助手</Text>
-            <Text style={styles.subtitle}>适配宝马 ID6 车机 • 全系 OPPO Car+ 无线互联</Text>
+            <Text style={styles.title}>宝马 CarLife+ 部署助手</Text>
+            <Text style={styles.subtitle}>宝马 ID6 原厂风格菜单 • 上车无感自动无线互联</Text>
           </View>
           <View style={[styles.badge, connected ? styles.badgeOk : styles.badgeIdle]}>
-            <Text style={styles.badgeText}>{connected ? '已连接' : '未连接'}</Text>
+            <Text style={styles.badgeText}>{connected ? 'SSH已连' : 'SSH未连'}</Text>
           </View>
         </View>
 
         <View style={styles.wirelessCard}>
           <View style={styles.pwdHeader}>
-            <Text style={styles.wirelessTitle}>零硬件无线投屏（OPPO Car+ 车联）</Text>
+            <Text style={styles.wirelessTitle}>CarLife+ 上车自动无线互联</Text>
             <View
               style={[
                 styles.badge,
-                bridgeStatus?.state === 'bridging' ? styles.badgeOk : styles.badgeIdle,
+                bridgeStatus?.state === 'bridging'
+                  ? styles.badgeOk
+                  : autoStatus?.serviceRunning
+                    ? { backgroundColor: '#0284c7' }
+                    : styles.badgeIdle,
               ]}
             >
               <Text style={styles.badgeText}>
@@ -1041,7 +1144,9 @@ function InstallerScreen() {
                   ? `投屏中 ${bridgeStatus.activeChannels}/${bridgeStatus.totalChannels}`
                   : bridgeStatus?.running
                     ? '连接中...'
-                    : '待连接'}
+                    : autoStatus?.serviceRunning
+                      ? '自动守护中'
+                      : '待开启'}
               </Text>
             </View>
           </View>
@@ -1051,7 +1156,9 @@ function InstallerScreen() {
             {bridgeStatus?.wifiIp || '未连车机热点'}
           </Text>
           <Text style={styles.meta}>
-            状态：{bridgeStatus?.detail || '先连上宝马车机热点，再点下方一键无线连接即可（免买蓝牙棒/免插线）'}
+            状态：{bridgeStatus?.detail && bridgeStatus.detail !== '未启动'
+              ? bridgeStatus.detail
+              : autoStatus?.lastEvent || '开启下方自动连接守护后，上车连入车机热点即可自动全屏投屏'}
           </Text>
           {bridgeStatus && bridgeStatus.totalBytes > 0 ? (
             <Text style={styles.meta}>
@@ -1060,78 +1167,158 @@ function InstallerScreen() {
             </Text>
           ) : null}
 
-          <View style={{ marginTop: 6 }}>
-            <Text style={styles.label}>车机无线 IP（留空则自动识别 Wi-Fi 网关 172.16.224.1 / 172.16.222.1）</Text>
+          <View style={[styles.keyBox, { marginTop: 8 }]}>
+            <View style={styles.pwdHeader}>
+              <Text style={styles.keyBoxTitle}>
+                1. 上车无感自动连接守护：{autoStatus?.enabled ? '已开启（开机自启）' : '未开启'}
+              </Text>
+              <TouchableOpacity
+                style={[
+                  styles.pkgActionBtn,
+                  autoStatus?.enabled ? styles.btnDanger : styles.btnSuccess,
+                ]}
+                onPress={handleToggleAutoConnect}
+              >
+                <Text style={styles.pkgActionText}>
+                  {autoStatus?.enabled ? '关闭自动守护' : '开启上车自连'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+            <Text style={[styles.hint, { marginTop: 4 }]}>
+              一次性授予以下 3 项后台权限后，手机放在兜里上车即可自动唤醒车联并投屏到宝马中控：
+            </Text>
+            <View style={[styles.row, { marginTop: 8, gap: 6 }]}>
+              <TouchableOpacity
+                style={[
+                  styles.subBtn,
+                  { flex: 1, paddingVertical: 8 },
+                  autoStatus?.overlayGranted && { borderColor: '#10b981', borderWidth: 1 },
+                ]}
+                onPress={() => void requestOverlayPermission()}
+              >
+                <Text style={[styles.subBtnText, { fontSize: 11 }]}>
+                  {autoStatus?.overlayGranted ? '✓ 悬浮窗已开' : '开悬浮窗拉起'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.subBtn,
+                  { flex: 1, paddingVertical: 8 },
+                  autoStatus?.batteryUnrestricted && { borderColor: '#10b981', borderWidth: 1 },
+                ]}
+                onPress={() => void requestBatteryExemption()}
+              >
+                <Text style={[styles.subBtnText, { fontSize: 11 }]}>
+                  {autoStatus?.batteryUnrestricted ? '✓ 电池无限制' : '开电池无限制'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.subBtn,
+                  { flex: 1, paddingVertical: 8 },
+                  autoStatus?.bluetoothGranted && { borderColor: '#10b981', borderWidth: 1 },
+                ]}
+                onPress={() => void requestAutoRuntimePerms()}
+              >
+                <Text style={[styles.subBtnText, { fontSize: 11 }]}>
+                  {autoStatus?.bluetoothGranted ? '✓ 蓝牙已授权' : '开蓝牙唤醒'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={[styles.keyBox, { marginTop: 8 }]}>
+            <Text style={styles.keyBoxTitle}>2. 宝马 5GHz 热点自动连入配置（4G/5G 流量同时在线）</Text>
+            <View style={[styles.row, { marginTop: 6, gap: 8 }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.label}>车机热点名称 (SSID)</Text>
+                <TextInput
+                  style={styles.input}
+                  value={bmwWifiSsid}
+                  onChangeText={setBmwWifiSsid}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="连 SSH 点读取或手动填"
+                  placeholderTextColor="#64748b"
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.label}>热点密码</Text>
+                <TextInput
+                  style={styles.input}
+                  value={bmwWifiPass}
+                  onChangeText={setBmwWifiPass}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="车机 Wi-Fi 密码"
+                  placeholderTextColor="#64748b"
+                />
+              </View>
+            </View>
+            <View style={[styles.row, { marginTop: 6, gap: 8 }]}>
+              <TouchableOpacity
+                style={[styles.subBtn, { flex: 1 }]}
+                onPress={handleReadBmwWifiAp}
+                disabled={loading}
+              >
+                <Text style={styles.subBtnText}>从车机读取热点</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.keyBtn, { flex: 1.1 }]}
+                onPress={() => void handleRegisterWifiAutoJoin()}
+              >
+                <Text style={styles.keyBtnText}>注册系统自动连热点</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.subBtn, { flex: 0.9 }]}
+                onPress={async () => {
+                  if (bmwWifiPass) await copyToClipboard(bmwWifiPass);
+                  await openNetworkSettings();
+                }}
+              >
+                <Text style={styles.subBtnText}>系统 Wi-Fi</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={{ marginTop: 8 }}>
+            <Text style={styles.label}>车机无线 IP（留空即可，自动通过 17239 信标识别 172.16.224.1 / 172.16.222.1）</Text>
             <TextInput
               style={styles.input}
               value={wirelessHuIp}
               onChangeText={setWirelessHuIp}
               autoCapitalize="none"
               autoCorrect={false}
-              placeholder={bridgeStatus?.huIp || '自动识别（如 172.16.224.1）'}
+              placeholder={bridgeStatus?.huIp || '自动识别（默认留空）'}
               placeholderTextColor="#64748b"
             />
           </View>
-
-          <View style={[styles.row, { marginTop: 8, gap: 8 }]}>
-            <TouchableOpacity
-              style={[styles.subBtn, { flex: 1 }]}
-              onPress={handleReadBmwWifiAp}
-              disabled={loading}
-            >
-              <Text style={styles.subBtnText}>读取宝马热点密码</Text>
-            </TouchableOpacity>
-            {bmwWifiPass ? (
-              <TouchableOpacity
-                style={[styles.keyBtn, { flex: 1 }]}
-                onPress={async () => {
-                  await copyToClipboard(bmwWifiPass);
-                  appendLog(`已复制宝马热点密码（${bmwWifiSsid}），请去手机 Wi-Fi 连接。`);
-                  await openNetworkSettings();
-                }}
-              >
-                <Text style={styles.keyBtnText}>复制密码并连 Wi-Fi</Text>
-              </TouchableOpacity>
-            ) : (
-              <TouchableOpacity
-                style={[styles.subBtn, { flex: 1 }]}
-                onPress={() => openNetworkSettings()}
-              >
-                <Text style={styles.subBtnText}>去连车机 Wi-Fi</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-          {bmwWifiSsid ? (
-            <Text selectable style={[styles.meta, { color: '#7dd3fc', marginTop: 6 }]}>
-              宝马热点：{bmwWifiSsid} | 密码：{bmwWifiPass || '(无)'}
-            </Text>
-          ) : null}
 
           <View style={[styles.row, { marginTop: 10, gap: 8 }]}>
             <TouchableOpacity
               style={[styles.wirelessBtn, { flex: 1.4 }]}
               onPress={() => handleStartWirelessCarPlus(false)}
             >
-              <Text style={styles.connectBtnText}>一键无线投屏 (OPPO Car+)</Text>
+              <Text style={styles.connectBtnText}>立即无线连接 CarLife+</Text>
             </TouchableOpacity>
             {bridgeStatus?.running ? (
               <TouchableOpacity
                 style={[styles.btnDanger, styles.wirelessStopBtn, { flex: 0.7 }]}
                 onPress={handleStopWirelessCarPlus}
               >
-                <Text style={styles.connectBtnText}>停止</Text>
+                <Text style={styles.connectBtnText}>断开</Text>
               </TouchableOpacity>
             ) : (
               <TouchableOpacity
                 style={[styles.subBtn, { flex: 0.7, justifyContent: 'center' }]}
                 onPress={handleLaunchCarPlusOnly}
               >
-                <Text style={styles.subBtnText}>仅拉起 Car+</Text>
+                <Text style={styles.subBtnText}>唤醒车联</Text>
               </TouchableOpacity>
             )}
           </View>
           <Text style={styles.hint}>
-            原理：免 root、免 BLE 发射器、免下载百度 CarLife！自动拉起手机自带最新版 OPPO Car+，并将 7 通道通过 Wi-Fi 网卡直传宝马车机硬解上屏，4G/5G 导航与音乐上网不受影响。若卡在旧会话可长按或停止后重试。
+            全自动流程：车辆点火 → 车机 8 秒自动拉起 CarLife+ 服务并广播 17239 信标 → 手机自动连入宝马 5GHz 热点 → 守护服务自动唤醒手机车联（OPPO Car+ / 小米 / vivo / 荣耀 / 百度 CarLife+）并全屏硬解投屏上屏！
           </Text>
         </View>
 

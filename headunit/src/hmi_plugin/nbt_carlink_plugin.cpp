@@ -6,6 +6,7 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -107,6 +108,7 @@ BmwApi g_api = {};
 void*  g_app = nullptr;
 void*  g_vtbl[48] = {};
 int    g_ipc_fd = -1;
+bool   g_autostart_scheduled = false;
 
 bool g_auto_start  = true;
 bool g_knob_cursor = false;
@@ -349,8 +351,19 @@ void stop_daemon() {
     write_shmem_state("STOPPED");
 }
 
-void ensure_daemon_running() {
-    if (ensure_ipc_connected()) return;
+bool is_daemon_ipc_alive() {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct sockaddr_un addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, carlink::kIpcSocketPath, sizeof(addr.sun_path) - 1);
+    bool ok = (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    ::close(fd);
+    return ok;
+}
+
+void spawn_daemon_process() {
     if (!file_exists("/opt/carlink/nbt-carlinkd")) return;
 
     ::mkdir(carlink::kRuntimeDir, 0755);
@@ -386,6 +399,29 @@ void ensure_daemon_running() {
 #endif
     ::close(in_fd);
     ::close(out_fd);
+}
+
+void ensure_daemon_running() {
+    if (ensure_ipc_connected()) return;
+    spawn_daemon_process();
+}
+
+// Pure-C detached background starter: touches ZERO HmiMain3D APIs and ZERO shared globals!
+void* delayed_autostart_worker(void* /*arg*/) {
+    // Wait 8 seconds after HmiMain3D finishes booting so QNX uap0/wfd0/mm-renderer settle calmly
+    for (int i = 0; i < 16; ++i) {
+        ::usleep(500000);
+        if (file_exists(kDisableFlag) || file_exists(kAutoStartFlag)) {
+            return nullptr;
+        }
+    }
+    if (!is_daemon_ipc_alive()) {
+        hmi_log("Delayed car-boot autostart (8s settled): spawning nbt-carlinkd");
+        spawn_daemon_process();
+    } else {
+        hmi_log("Delayed car-boot autostart: nbt-carlinkd already online");
+    }
+    return nullptr;
 }
 
 void refresh_settings_ui(void* self) {
@@ -461,7 +497,7 @@ bool resolve_bmw_api() {
 }
 
 bool on_act_start(void* self, const void* /*parcel*/) {
-    hmi_log("Action 21: Start OPPO Car+");
+    hmi_log("Action 21: Start CarLife+");
     clear_boot_guard();
     ensure_daemon_running();
     ::usleep(120000);
@@ -578,14 +614,22 @@ bool app_on_init(void* self) {
         g_api.add_handler2(self, kStateSettings, kHandlerFocus, &d_set);
     }
 
-    // Keep app_on_init minimal & synchronous-safe (identical to car-verified v0.9.0):
-    // NO spawn() and NO updateModel() during HmiMain3D boot!
+    // Keep app_on_init minimal & synchronous-safe:
+    // NO synchronous spawn() and NO updateModel() during HmiMain3D boot!
     bool ok = g_api.plugin_on_init(self);
     if (ok) {
         clear_boot_guard();
+        if (!file_exists(kAutoStartFlag) && !g_autostart_scheduled) {
+            pthread_t tid;
+            if (::pthread_create(&tid, nullptr, &delayed_autostart_worker, nullptr) == 0) {
+                ::pthread_detach(tid);
+                g_autostart_scheduled = true;
+                hmi_log("Scheduled 8s delayed car-boot autostart for CarLife+ daemon");
+            }
+        }
     }
     write_shmem_state(ok ? "READY" : "INIT_FAIL");
-    hmi_log(ok ? "base PluginApp::onInit -> OK" : "base PluginApp::onInit -> FALSE");
+    hmi_log(ok ? "base PluginApp::onInit -> OK (CarLife+ OEM menu active)" : "base PluginApp::onInit -> FALSE");
     return ok;
 }
 
@@ -687,7 +731,7 @@ extern "C" __attribute__((visibility("default"))) BmwPluginAppInfo pluginAppInfo
 BmwPluginAppInfo pluginAppInfo = {
     1U,
     0U,
-    "OPPO Car+",
+    "CarLife+",
     "NBT-CarLink",
     1U,
     &nbt_carlink_create_app,
