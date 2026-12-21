@@ -13,6 +13,8 @@ struct BmwInputCallbacks {
     std::function<bool()> is_overlay_visible;
     // True when CarLife+ session is active (even if minimized to background, for MFL media skip / voice)
     std::function<bool()> is_streaming;
+    // True when CarLife+ owns A2I Entertainment audio (0x1d0); false when native BMW Bluetooth AVRCP owns cluster list
+    std::function<bool()> is_a2i_audio_active;
 
     // Multi-touch event in physical panel pixels (0..panel_w-1, 0..panel_h-1)
     // motion_action uses Android MotionEvent action codes:
