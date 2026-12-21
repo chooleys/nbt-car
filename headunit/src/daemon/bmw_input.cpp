@@ -506,15 +506,18 @@ struct BmwInputManager::Impl {
     bool              ccs_push_down;
     bool              ccs_slot_down[7];
 
-    // MFL steering-wheel skip, thumb-wheel, Dial-guard, & PTT voice button state
+    // MFL steering-wheel skip, thumb-wheel, Dial/cluster-list guard, & PTT voice button state
     bool              mfl_next_down;
     bool              mfl_prev_down;
     bool              mfl_media_paused;
+    bool              car_muted;
     bool              ptt_down;
     bool              ptt_fired;
     uint64_t          ptt_down_ms;
+    uint8_t           wheel_last_val;
     uint64_t          wheel_skip_ms;
-    uint64_t          mfl_tel_ms;         // Last steering-wheel Dial press (never hijack cluster call-history wheel)
+    uint64_t          mfl_cluster_list_until_ms; // Suspend thumb-wheel skip while cluster Call History / list is open
+    uint64_t          last_mute_toggle_ms;       // Deduplicate 0x20 AudioMaster Mute vs 0x15/0C knob press
 
     // AudioMaster (0x20 / 0x0C08) amplifier volume deduplication state
     int               last_vol_level;
@@ -549,11 +552,14 @@ struct BmwInputManager::Impl {
           mfl_next_down(false),
           mfl_prev_down(false),
           mfl_media_paused(false),
+          car_muted(false),
           ptt_down(false),
           ptt_fired(false),
           ptt_down_ms(0),
+          wheel_last_val(0x7FU),
           wheel_skip_ms(0),
-          mfl_tel_ms(0),
+          mfl_cluster_list_until_ms(0),
+          last_mute_toggle_ms(0),
           last_vol_level(-1),
           last_vol_max(-1),
           last_vol_min(-1),
@@ -576,13 +582,16 @@ struct BmwInputManager::Impl {
         ccs_last_pos  = -1;
         ccs_tilt_key  = 0;
         ccs_push_down = false;
-        mfl_next_down     = false;
-        mfl_prev_down     = false;
-        mfl_media_paused  = false;
-        ptt_down          = false;
-        ptt_fired         = false;
-        wheel_skip_ms     = 0;
-        mfl_tel_ms        = 0;
+        mfl_next_down             = false;
+        mfl_prev_down             = false;
+        mfl_media_paused          = false;
+        car_muted                 = false;
+        ptt_down                  = false;
+        ptt_fired                 = false;
+        wheel_last_val            = 0x7FU;
+        wheel_skip_ms             = 0;
+        mfl_cluster_list_until_ms = 0;
+        last_mute_toggle_ms       = 0;
         last_vol_level    = -1;
         std::memset(slot_down, 0, sizeof(slot_down));
         std::memset(ccs_slot_down, 0, sizeof(ccs_slot_down));
@@ -927,10 +936,11 @@ struct BmwInputManager::Impl {
             most_stage = 2;
             dsi_set_notification(kAttrCommState);
 
-            // Subscribe to iDrive controllers (0xE5xx), steering wheel MFL (0x1501/0x1502), & AudioMaster (0x2000)
+            // Subscribe to iDrive controllers (0xE5xx), steering wheel MFL (0x1501/0x1502),
+            // center console audio panel (0x150C), & AudioMaster (0x2000)
             static const uint16_t kDevKeys[] = {
                 0xE510U, 0xE503U, 0xE505U, 0xE512U, 0xE514U, 0xE501U, 0xE502U,
-                0x1501U, 0x1502U, 0x2000U
+                0x1501U, 0x1502U, 0x150CU, 0x2000U
             };
             std::vector<uint8_t> req;
             put_le32(req, client_id);
@@ -940,7 +950,7 @@ struct BmwInputManager::Impl {
             }
             while ((req.size() % 4U) != 0U) req.push_back(0);
             dsi_send_request(kReqRegisterDevCtrls, req);
-            std::printf("[BMW-MOST] Subscribed iDrive knob (0xE5) + MFL voice/media (0x15) + AudioMaster volume (0x20)\n");
+            std::printf("[BMW-MOST] Subscribed iDrive (0xE5) + MFL/Panel (0x1501/02/0C) + AudioMaster (0x2000)\n");
             return;
         }
 
@@ -961,10 +971,79 @@ struct BmwInputManager::Impl {
 
         if (fblock == 0x15U) {
             handle_mfl_status(inst, fkt, d, pay_len);
-        } else if (fblock == 0x20U && fkt == 0x0C08U) {
-            handle_volume_status(d, pay_len);
+        } else if (fblock == 0x20U) {
+            if (fkt == 0x0C08U) {
+                handle_volume_status(d, pay_len);
+            } else {
+                handle_audiomaster_extra(inst, fkt, d, pay_len);
+            }
         } else if (fblock == 0xE5U) {
             handle_idrive_ccs_status(inst, fkt, d, pay_len);
+        }
+    }
+
+    void trigger_mute_pause(bool muted, const char* source) {
+        const uint64_t now = mono_ms();
+        if (last_mute_toggle_ms > 0 && (now - last_mute_toggle_ms) < 450ULL && car_muted == muted) {
+            return;
+        }
+        car_muted           = muted;
+        mfl_media_paused    = muted;
+        last_mute_toggle_ms = now;
+        const bool streaming = cbs.is_streaming && cbs.is_streaming();
+        if (streaming && cbs.on_hard_key) {
+            const int key = muted ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
+            std::printf("[BMW-MUTE] %s -> %s (%d)\n",
+                        source, muted ? "MUTED -> CLKEY_MEDIA_STOP" : "UNMUTED -> CLKEY_MEDIA_START", key);
+            cbs.on_hard_key(key);
+        }
+    }
+
+    void handle_audiomaster_extra(uint8_t inst, uint16_t fkt, const uint8_t* d, size_t n) {
+        if (!d || n == 0) return;
+        // Deduplicate & log changed AudioMaster (0x20) status frames (e.g. Mute 0x0113 / 0x0C09 / 0x0C0A / 0x0C0B)
+        static uint16_t am_fkt[24];
+        static uint8_t  am_last[24][4];
+        static uint8_t  am_len[24];
+        static int      am_n = 0;
+        const uint8_t clen = static_cast<uint8_t>(n > 4U ? 4U : n);
+        int slot = -1;
+        for (int i = 0; i < am_n; ++i) {
+            if (am_fkt[i] == fkt) { slot = i; break; }
+        }
+        bool had_prev = (slot >= 0);
+        bool changed  = false;
+        uint8_t prev_b[4] = {0, 0, 0, 0};
+        uint8_t prev_len  = 0;
+        if (slot < 0 && am_n < 24) {
+            slot = am_n++;
+            am_fkt[slot] = fkt;
+            am_len[slot] = clen;
+            std::memcpy(am_last[slot], d, clen);
+            changed = true;
+        } else if (slot >= 0) {
+            prev_len = am_len[slot];
+            std::memcpy(prev_b, am_last[slot], prev_len);
+            if (am_len[slot] != clen || std::memcmp(am_last[slot], d, clen) != 0) {
+                am_len[slot] = clen;
+                std::memcpy(am_last[slot], d, clen);
+                changed = true;
+            }
+        }
+        if (!changed) return;
+        std::printf("[BMW-AM] 20/%02X fkt=0x%03X len=%u data=%02X %02X %02X %02X\n",
+                    inst, fkt, static_cast<unsigned>(n),
+                    d[0], n > 1 ? d[1] : 0, n > 2 ? d[2] : 0, n > 3 ? d[3] : 0);
+
+        // Only react to Mute transitions after baseline is established
+        if (!had_prev) return;
+        if (fkt == 0x0113U || fkt == 0x0C09U || fkt == 0x0C0AU || fkt == 0x0C0BU ||
+            fkt == 0x0C06U || fkt == 0x0C07U) {
+            const uint8_t prev_m = (prev_len > 0) ? prev_b[prev_len - 1] : 0;
+            const uint8_t cur_m  = d[clen - 1];
+            if ((prev_m == 0) != (cur_m == 0)) {
+                trigger_mute_pause(cur_m != 0, "AudioMaster Mute");
+            }
         }
     }
 
@@ -979,10 +1058,16 @@ struct BmwInputManager::Impl {
             (now - last_vol_ms) < 40ULL) {
             return;
         }
+        const bool level_changed = (last_vol_level >= 0 && level != last_vol_level);
         last_vol_level = level;
         last_vol_max   = vmax;
         last_vol_min   = vmin;
         last_vol_ms    = now;
+
+        // Turning the volume knob while muted unmutes BMW's amp -> resume playback automatically!
+        if (car_muted && level_changed && level > 0) {
+            trigger_mute_pause(false, "Volume knob turned while muted");
+        }
 
         int pct = (level * 100) / vmax;
         if (pct < 0) pct = 0;
@@ -1034,7 +1119,7 @@ struct BmwInputManager::Impl {
         }
 
         if (fkt != 0x511U && fkt != 0xC07U) {
-            handle_mfl_extra(fkt, d, n, visible, streaming);
+            handle_mfl_extra(inst, fkt, d, n, visible, streaming);
             return;
         }
         const bool a2i_owned = cbs.is_a2i_audio_active && cbs.is_a2i_audio_active();
@@ -1056,64 +1141,145 @@ struct BmwInputManager::Impl {
         }
     }
 
-    // Steering-wheel thumb wheel (C30 rotate / C31 press) & Dial button guard:
-    // - Dial button (0x513..0x516): owned natively by BMW Bluetooth HFP/PBAP cluster Call History.
-    //   Record timestamp so thumb-wheel scrolling in the cluster call list is never intercepted.
-    // - Thumb wheel (0xC30/0xC31):
-    //   * When native BMW Bluetooth A2DP/AVRCP is active (!is_a2i_audio_active), BMW's own cluster
-    //     Music List handles scrolling & pressing natively — do NOT inject duplicate keys!
-    //   * When CarLife+ A2I 0x1d0 audio is active (no cluster song list):
-    //     scrolling DOWN (< 0x7F) -> CLKEY_SEEK_ADD (16, Next track) immediately (350ms debounce);
-    //     scrolling UP   (> 0x7F) -> CLKEY_SEEK_SUB (15, Prev track) immediately (350ms debounce);
-    //     pressing 0xC31          -> Play / Pause (CLKEY_MEDIA_START / CLKEY_MEDIA_STOP).
-    void handle_mfl_extra(uint16_t fkt, const uint8_t* d, size_t n, bool /*visible*/, bool streaming) {
+    // Steering-wheel thumb wheel (C30 rotate / C31 press), Dial/cluster-list guard, & Console Volume-Knob Mute:
+    // 1) Continuous thumb wheel (0xC30): handled BEFORE value-change deduplication so repeated 0x7E/0x80
+    //    notches during continuous scrolling all fire (filtering only <150ms MOST bus duplicates).
+    // 2) Dial / cluster-list guard: ANY non-volume/non-media/non-PTT button press on steering wheel (15/01, 15/02,
+    //    such as Telephone/Dial 0x510 / 0x503 / 0x504 / 0x513..0x516 / 0xC32 or MODE) arms an 8s guard that
+    //    auto-extends by 6s on every thumb-wheel scroll (matching BMW's cluster list timeout) so scrolling
+    //    Call History NEVER skips CarLife+ tracks!
+    // 3) Center console Volume-Knob Mute press (15/0C panel or 0xC01 press byte): toggles CLKEY_MEDIA_STOP/START
+    //    deduplicated against AudioMaster (0x20) Mute so pressing the volume knob pauses & resumes music!
+    void handle_mfl_extra(uint8_t inst, uint16_t fkt, const uint8_t* d, size_t n, bool /*visible*/, bool streaming) {
+        if (!d || n == 0) return;
         const uint8_t v = d[0];
-        if (fkt == 0x401U || fkt == 0x501U || fkt == 0x502U) return; // periodic noise
-        static uint16_t seen_fkt[24];
-        static uint8_t  seen_val[24];
-        static int      seen_n = 0;
-        int slot = -1;
-        for (int i = 0; i < seen_n; ++i) if (seen_fkt[i] == fkt) { slot = i; break; }
-        bool changed = false;
-        if (slot < 0 && seen_n < 24) { slot = seen_n++; seen_fkt[slot] = fkt; seen_val[slot] = v; changed = true; }
-        else if (slot >= 0 && seen_val[slot] != v) { seen_val[slot] = v; changed = true; }
-        if (changed) {
-            std::printf("[BMW-MFL] fkt=0x%03X len=%u data0=%02X\n", fkt, static_cast<unsigned>(n), v);
-        }
-        if (!changed) return;
+        if (fkt == 0x401U || fkt == 0x501U || fkt == 0x502U) return; // steering vol / periodic noise
+        if (inst == 0x0CU && fkt == 0xC02U) return;                  // 8-byte BMW favourite memory keys
 
         const uint64_t now = mono_ms();
-        if (fkt == 0x513U || fkt == 0x514U || fkt == 0x515U || fkt == 0x516U) {
-            if (v == 0x01U) {
-                mfl_tel_ms = now;
-                std::printf("[BMW-MFL] Dial button (fkt=0x%03X) -> leaving native BMW cluster Call History untouched\n", fkt);
+        const bool a2i_owned = cbs.is_a2i_audio_active && cbs.is_a2i_audio_active();
+
+        // 1) Handle thumb wheel 0xC30 BEFORE seen_val filtering so continuous scrolling (repeated 0x7E / 0x80) works!
+        if (fkt == 0xC30U) {
+            if (v == 0x7FU) {
+                wheel_last_val = 0x7FU;
+                return;
+            }
+            // If steering-wheel Dial / cluster list is open, extend the guard window and stay hands-off!
+            if (mfl_cluster_list_until_ms > 0 && now < mfl_cluster_list_until_ms) {
+                mfl_cluster_list_until_ms = now + 6000ULL;
+                wheel_last_val = v;
+                return;
+            }
+            if (!streaming || !a2i_owned || !cbs.on_hard_key) {
+                wheel_last_val = v;
+                return;
+            }
+            // Filter 1-10ms MOST bus echo of the same notch (<150ms same value, <50ms after returning to 0x7F)
+            const uint64_t min_gap = (v == wheel_last_val) ? 150ULL : 50ULL;
+            if (wheel_skip_ms > 0 && (now - wheel_skip_ms) < min_gap) {
+                return;
+            }
+            wheel_last_val = v;
+            wheel_skip_ms  = now;
+            if (v < 0x7FU) {
+                std::printf("[BMW-MFL] Thumb wheel DOWN (0x%02X, A2I mode) -> CLKEY_SEEK_ADD (16 Next)\n", v);
+                cbs.on_hard_key(CLKEY_SEEK_ADD);
+            } else {
+                std::printf("[BMW-MFL] Thumb wheel UP (0x%02X, A2I mode) -> CLKEY_SEEK_SUB (15 Prev)\n", v);
+                cbs.on_hard_key(CLKEY_SEEK_SUB);
             }
             return;
         }
 
-        const bool a2i_owned = cbs.is_a2i_audio_active && cbs.is_a2i_audio_active();
-        if (!streaming || !a2i_owned || !cbs.on_hard_key) return;
-        if (mfl_tel_ms > 0 && (now - mfl_tel_ms) < 10000ULL) return; // cluster Call History active
+        // Track up to 4 payload bytes per (inst, fkt) so multi-byte button frames are caught cleanly
+        static uint32_t seen_key[32];
+        static uint8_t  seen_bytes[32][4];
+        static uint8_t  seen_len[32];
+        static int      seen_n = 0;
+        const uint32_t key_id = (static_cast<uint32_t>(inst) << 16) | fkt;
+        const uint8_t clen    = static_cast<uint8_t>(n > 4U ? 4U : n);
+        int slot = -1;
+        for (int i = 0; i < seen_n; ++i) {
+            if (seen_key[i] == key_id) { slot = i; break; }
+        }
+        bool had_prev = (slot >= 0);
+        bool changed  = false;
+        uint8_t prev_b[4] = {0, 0, 0, 0};
+        uint8_t prev_len  = 0;
+        if (slot < 0 && seen_n < 32) {
+            slot = seen_n++;
+            seen_key[slot] = key_id;
+            seen_len[slot] = clen;
+            std::memcpy(seen_bytes[slot], d, clen);
+            changed = true;
+        } else if (slot >= 0) {
+            prev_len = seen_len[slot];
+            std::memcpy(prev_b, seen_bytes[slot], prev_len);
+            if (seen_len[slot] != clen || std::memcmp(seen_bytes[slot], d, clen) != 0) {
+                seen_len[slot] = clen;
+                std::memcpy(seen_bytes[slot], d, clen);
+                changed = true;
+            }
+        }
+        if (!changed) return;
 
-        if (fkt == 0xC30U) {
-            if (v == 0x7FU) return; // rest position
-            if (wheel_skip_ms > 0 && (now - wheel_skip_ms) < 350ULL) return;
-            wheel_skip_ms = now;
-            if (v < 0x7FU) {
-                std::printf("[BMW-MFL] Thumb wheel DOWN (A2I mode) -> CLKEY_SEEK_ADD (16 Next)\n");
-                cbs.on_hard_key(CLKEY_SEEK_ADD);
-            } else {
-                std::printf("[BMW-MFL] Thumb wheel UP (A2I mode) -> CLKEY_SEEK_SUB (15 Prev)\n");
-                cbs.on_hard_key(CLKEY_SEEK_SUB);
-            }
-        } else if (fkt == 0xC31U) {
+        std::printf("[BMW-MFL] 15/%02X fkt=0x%03X len=%u data=%02X %02X %02X %02X\n",
+                    inst, fkt, static_cast<unsigned>(n),
+                    d[0], n > 1 ? d[1] : 0, n > 2 ? d[2] : 0, n > 3 ? d[3] : 0);
+
+        if (!had_prev) return; // Ignore initial boot/subscribe state snapshots
+
+        auto any_nonzero = [](const uint8_t* b, uint8_t l) -> bool {
+            for (uint8_t i = 0; i < l; ++i) if (b[i] != 0) return true;
+            return false;
+        };
+        const bool was_nz = any_nonzero(prev_b, prev_len);
+        const bool now_nz = any_nonzero(d, clen);
+
+        // 2) Thumb-wheel PRESS (0xC31)
+        if (fkt == 0xC31U) {
             if (v != 0) {
-                mfl_media_paused = !mfl_media_paused;
-                const int key = mfl_media_paused ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
-                std::printf("[BMW-MFL] Thumb wheel PRESS (A2I mode) -> %s (%d)\n",
-                            mfl_media_paused ? "CLKEY_MEDIA_STOP" : "CLKEY_MEDIA_START", key);
-                cbs.on_hard_key(key);
+                if (mfl_cluster_list_until_ms > 0 && now < mfl_cluster_list_until_ms) {
+                    // Driver confirmed a contact/item in BMW's cluster list -> shorten guard to 2s, do NOT toggle music!
+                    mfl_cluster_list_until_ms = now + 2000ULL;
+                    std::printf("[BMW-MFL] Thumb wheel PRESS while cluster list active -> hands-off\n");
+                    return;
+                }
+                if (streaming && a2i_owned && cbs.on_hard_key) {
+                    mfl_media_paused = !mfl_media_paused;
+                    const int key = mfl_media_paused ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
+                    std::printf("[BMW-MFL] Thumb wheel PRESS (A2I mode) -> %s (%d)\n",
+                                mfl_media_paused ? "CLKEY_MEDIA_STOP" : "CLKEY_MEDIA_START", key);
+                    cbs.on_hard_key(key);
+                }
             }
+            return;
+        }
+
+        // 3) Center console Volume knob (fkt 0xC01): d[2]==1/2 is vol down/up; d[2]>=3 is mute/power push!
+        if (fkt == 0xC01U) {
+            if (n >= 3 && d[2] >= 0x03U && (prev_len < 3 || prev_b[2] == 0)) {
+                trigger_mute_pause(!car_muted, "Console volume knob push (0xC01)");
+            }
+            return;
+        }
+
+        // 4) Center console Audio Panel (15/0C) mute / power button press (excluding 0xC02 favs & 0xC07 skip)
+        if (inst == 0x0CU) {
+            if (!was_nz && now_nz && (fkt == 0xC03U || fkt == 0xC04U || fkt == 0xC05U ||
+                                      fkt == 0xC06U || fkt == 0xC08U || fkt == 0x402U || fkt == 0x513U)) {
+                trigger_mute_pause(!car_muted, "Console panel mute button (15/0C)");
+            }
+            return;
+        }
+
+        // 5) Steering wheel (15/01, 15/02): ANY other button press (Dial 0x510 / 0x503 / 0x504 / 0x513..0x516 /
+        //    0xC32 / MODE) opens a BMW instrument-cluster list (Call History / Source) -> suspend thumb-wheel skip!
+        if ((inst == 0x01U || inst == 0x02U) && !was_nz && now_nz) {
+            mfl_cluster_list_until_ms = now + 8000ULL;
+            std::printf("[BMW-MFL] Steering Dial/List button pressed (15/%02X fkt=0x%03X) -> suspending thumb-wheel skip for 8s\n",
+                        inst, fkt);
         }
     }
 
