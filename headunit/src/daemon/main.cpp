@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.5-id6-universal (QNX 6.5.0 armv7 | SmartBT/A2I+KnobEnter+WheelTurns+MFLVoice)\n");
+            std::printf("nbt-carlinkd 1.0.6-id6-universal (QNX 6.5.0 armv7 | CarLifeKeymap20-24+MFLSeek+PTTLong750)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.5-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.6-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     case carlink::IPC_INPUT_TILT: {
-                        int kc = (msg.arg0 == 1) ? 19 : (msg.arg0 == 2) ? 20 : (msg.arg0 == 3) ? 21 : 22;
+                        int kc = (msg.arg0 == 1) ? 0x17 : (msg.arg0 == 2) ? 0x18 : (msg.arg0 == 3) ? 0x15 : 0x16;
                         carlife_hu.send_hard_key(kc);
                         break;
                     }
@@ -738,11 +738,11 @@ int main(int argc, char** argv) {
                         }
                         if (msg.arg1 != 0) {
                             int cl_key = -1;
-                            if (msg.arg0 == carlink::KEY_IDRIVE_PUSH) cl_key = 66; // KEYCODE_ENTER
-                            else if (msg.arg0 == carlink::KEY_IDRIVE_BACK) cl_key = 4; // BACK
-                            else if (msg.arg0 == carlink::KEY_IDRIVE_MENU) cl_key = 3; // HOME
-                            else if (msg.arg0 == carlink::KEY_MFL_NEXT) cl_key = 87; // MEDIA_NEXT
-                            else if (msg.arg0 == carlink::KEY_MFL_PREV) cl_key = 88; // MEDIA_PREVIOUS
+                            if (msg.arg0 == carlink::KEY_IDRIVE_PUSH) cl_key = 0x14; // CLKEY_OK (20)
+                            else if (msg.arg0 == carlink::KEY_IDRIVE_BACK) cl_key = 0x0E; // CLKEY_BACK (14)
+                            else if (msg.arg0 == carlink::KEY_IDRIVE_MENU) cl_key = 0x01; // CLKEY_HOME (1)
+                            else if (msg.arg0 == carlink::KEY_MFL_NEXT) cl_key = 0x10; // CLKEY_SEEK_ADD (16)
+                            else if (msg.arg0 == carlink::KEY_MFL_PREV) cl_key = 0x0F; // CLKEY_SEEK_SUB (15)
                             else if (msg.arg0 == carlink::KEY_MFL_VOICE) {
                                 carlife_hu.trigger_voice_assistant(video_renderer.is_visible());
                             }

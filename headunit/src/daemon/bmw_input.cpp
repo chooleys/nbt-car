@@ -23,19 +23,27 @@ namespace {
 static const uint16_t    kBmwTouchUdpPort = 30567U;
 static const char* const kTouchPeerPath   = "/var/opt/carlink/touch-peer";
 
-// Android KeyEvent codes understood by CarLife+ 0x68008 dispatchKeyEvent
-enum AndroidKeyCode {
-    AKEY_HOME             = 3,
-    AKEY_BACK             = 4,
-    AKEY_DPAD_UP          = 19,
-    AKEY_DPAD_DOWN        = 20,
-    AKEY_DPAD_LEFT        = 21,
-    AKEY_DPAD_RIGHT       = 22,
-    AKEY_DPAD_CENTER      = 23,
-    AKEY_ENTER            = 66,
-    AKEY_MEDIA_PLAY_PAUSE = 85,
-    AKEY_MEDIA_NEXT       = 87,
-    AKEY_MEDIA_PREVIOUS   = 88
+// Baidu CarLife CommonParams 0x68008 (CarlifeCarHardKeyCode) keycode enum
+// Live-verified on 2019 BMW F35 + OPPO Car+ 17.32.4 (com.baidu.carlife.oppo 8.9.1):
+//   0x14 (20) = OK (confirm), 0x15 (21) = LEFT, 0x16 (22) = RIGHT,
+//   0x17 (23) = UP,           0x18 (24) = DOWN,
+//   0x0E (14) = BACK,         0x01 (1)  = HOME,
+//   0x0F (15) = SEEK_SUB,     0x10 (16) = SEEK_ADD,
+//   0x1F (31) = MEDIA_START,  0x20 (32) = MEDIA_STOP,
+//   0x21 (33) = VR_START
+enum CarLifeHardKeyCode {
+    CLKEY_HOME        = 0x01,
+    CLKEY_BACK        = 0x0E,
+    CLKEY_SEEK_SUB    = 0x0F,
+    CLKEY_SEEK_ADD    = 0x10,
+    CLKEY_OK          = 0x14,
+    CLKEY_MOVE_LEFT   = 0x15,
+    CLKEY_MOVE_RIGHT  = 0x16,
+    CLKEY_MOVE_UP     = 0x17,
+    CLKEY_MOVE_DOWN   = 0x18,
+    CLKEY_MEDIA_START = 0x1F,
+    CLKEY_MEDIA_STOP  = 0x20,
+    CLKEY_VR_START    = 0x21
 };
 
 // ============================================================================
@@ -451,18 +459,18 @@ static const uint32_t kClientSubscriptions[] = {
 
 int tilt_clock_to_dpad(unsigned dir) {
     if (dir == 0 || dir > 12) return 0;
-    if (dir == 12 || dir <= 2) return AKEY_DPAD_UP;
-    if (dir <= 5) return AKEY_DPAD_RIGHT;
-    if (dir <= 8) return AKEY_DPAD_DOWN;
-    return AKEY_DPAD_LEFT;
+    if (dir == 12 || dir <= 2) return CLKEY_MOVE_UP;
+    if (dir <= 5) return CLKEY_MOVE_RIGHT;
+    if (dir <= 8) return CLKEY_MOVE_DOWN;
+    return CLKEY_MOVE_LEFT;
 }
 
 int ccs_bitmask_to_dpad(unsigned dir) {
     switch (dir) {
-        case 1: return AKEY_DPAD_UP;
-        case 2: return AKEY_DPAD_RIGHT;
-        case 4: return AKEY_DPAD_DOWN;
-        case 8: return AKEY_DPAD_LEFT;
+        case 1: return CLKEY_MOVE_UP;
+        case 2: return CLKEY_MOVE_RIGHT;
+        case 4: return CLKEY_MOVE_DOWN;
+        case 8: return CLKEY_MOVE_LEFT;
         default: return 0;
     }
 }
@@ -498,14 +506,14 @@ struct BmwInputManager::Impl {
     bool              ccs_push_down;
     bool              ccs_slot_down[7];
 
-    // MFL steering-wheel skip, thumb-wheel (WheelTurns), Dial-guard, & PTT voice button state
+    // MFL steering-wheel skip, thumb-wheel, Dial-guard, & PTT voice button state
     bool              mfl_next_down;
     bool              mfl_prev_down;
+    bool              mfl_media_paused;
     bool              ptt_down;
     bool              ptt_fired;
     uint64_t          ptt_down_ms;
-    int               wheel_pending_key;  // AKEY_MEDIA_NEXT or AKEY_MEDIA_PREVIOUS (BMW F-series 0xC30/0xC31)
-    uint64_t          wheel_turn_ms;
+    uint64_t          wheel_skip_ms;
     uint64_t          mfl_tel_ms;         // Last steering-wheel Dial press (never hijack cluster call-history wheel)
 
     // AudioMaster (0x20 / 0x0C08) amplifier volume deduplication state
@@ -540,11 +548,11 @@ struct BmwInputManager::Impl {
           ccs_push_down(false),
           mfl_next_down(false),
           mfl_prev_down(false),
+          mfl_media_paused(false),
           ptt_down(false),
           ptt_fired(false),
           ptt_down_ms(0),
-          wheel_pending_key(0),
-          wheel_turn_ms(0),
+          wheel_skip_ms(0),
           mfl_tel_ms(0),
           last_vol_level(-1),
           last_vol_max(-1),
@@ -568,12 +576,12 @@ struct BmwInputManager::Impl {
         ccs_last_pos  = -1;
         ccs_tilt_key  = 0;
         ccs_push_down = false;
-        mfl_next_down  = false;
-        mfl_prev_down  = false;
+        mfl_next_down     = false;
+        mfl_prev_down     = false;
+        mfl_media_paused  = false;
         ptt_down          = false;
         ptt_fired         = false;
-        wheel_pending_key = 0;
-        wheel_turn_ms     = 0;
+        wheel_skip_ms     = 0;
         mfl_tel_ms        = 0;
         last_vol_level    = -1;
         std::memset(slot_down, 0, sizeof(slot_down));
@@ -1011,12 +1019,14 @@ struct BmwInputManager::Impl {
                 ptt_down      = false;
                 ptt_fired     = false;
                 if (was_down && !already) {
-                    bool is_long = (held >= 650ULL);
+                    bool is_long = (held >= 750ULL);
                     std::printf("[BMW-PTT] Steering-wheel voice button RELEASED (%llu ms, %s)\n",
                                 static_cast<unsigned long long>(held), is_long ? "long" : "short");
-                    // Trigger CarLife+ / OPPO Car+ voice assistant on both short & long press while active!
-                    if ((visible || (is_long && streaming)) && cbs.on_voice_button) {
-                        cbs.on_voice_button(is_long);
+                    // Match BMW factory CarPlay behavior:
+                    // - Short press (<750ms) belongs to BMW's native HmiMain3D voice dialog (never double-trigger Xiaobu).
+                    // - Long press (>=750ms) wakes OPPO Xiaobu ONLY without waking BMW's native voice assistant!
+                    if (is_long && streaming && cbs.on_voice_button) {
+                        cbs.on_voice_button(true);
                     }
                 }
             }
@@ -1027,17 +1037,18 @@ struct BmwInputManager::Impl {
             handle_mfl_extra(fkt, d, n, visible, streaming);
             return;
         }
+        const bool a2i_owned = cbs.is_a2i_audio_active && cbs.is_a2i_audio_active();
         if (v == 0x02U && !mfl_next_down) {
             mfl_next_down = true;
-            if (streaming && cbs.on_hard_key) {
-                std::printf("[BMW-MFL] Steering wheel NEXT track (fkt=0x%03X)\n", fkt);
-                cbs.on_hard_key(AKEY_MEDIA_NEXT);
+            if (streaming && a2i_owned && cbs.on_hard_key) {
+                std::printf("[BMW-MFL] Next track button (fkt=0x%03X) -> CLKEY_SEEK_ADD (16)\n", fkt);
+                cbs.on_hard_key(CLKEY_SEEK_ADD);
             }
         } else if (v == 0x01U && !mfl_prev_down) {
             mfl_prev_down = true;
-            if (streaming && cbs.on_hard_key) {
-                std::printf("[BMW-MFL] Steering wheel PREV track (fkt=0x%03X)\n", fkt);
-                cbs.on_hard_key(AKEY_MEDIA_PREVIOUS);
+            if (streaming && a2i_owned && cbs.on_hard_key) {
+                std::printf("[BMW-MFL] Prev track button (fkt=0x%03X) -> CLKEY_SEEK_SUB (15)\n", fkt);
+                cbs.on_hard_key(CLKEY_SEEK_SUB);
             }
         } else if (v == 0x00U) {
             mfl_next_down = false;
@@ -1047,14 +1058,14 @@ struct BmwInputManager::Impl {
 
     // Steering-wheel thumb wheel (C30 rotate / C31 press) & Dial button guard:
     // - Dial button (0x513..0x516): owned natively by BMW Bluetooth HFP/PBAP cluster Call History.
-    //   Never hijack into KEYCODE_CALL; instead record timestamp so thumb-wheel scrolling in the
-    //   cluster call list is never misinterpreted as media skip.
+    //   Record timestamp so thumb-wheel scrolling in the cluster call list is never intercepted.
     // - Thumb wheel (0xC30/0xC31):
     //   * When native BMW Bluetooth A2DP/AVRCP is active (!is_a2i_audio_active), BMW's own cluster
     //     Music List handles scrolling & pressing natively — do NOT inject duplicate keys!
-    //   * When CarLife+ A2I 0x1d0 audio is active, follow BMW F-series WheelTurns (NBT-AAD verified):
-    //     0xC30 < 0x7F = scroll DOWN -> Next track (87); > 0x7F = scroll UP -> Prev track (88);
-    //     pressing 0xC31 within 4s fires the selected track skip.
+    //   * When CarLife+ A2I 0x1d0 audio is active (no cluster song list):
+    //     scrolling DOWN (< 0x7F) -> CLKEY_SEEK_ADD (16, Next track) immediately (350ms debounce);
+    //     scrolling UP   (> 0x7F) -> CLKEY_SEEK_SUB (15, Prev track) immediately (350ms debounce);
+    //     pressing 0xC31          -> Play / Pause (CLKEY_MEDIA_START / CLKEY_MEDIA_STOP).
     void handle_mfl_extra(uint16_t fkt, const uint8_t* d, size_t n, bool /*visible*/, bool streaming) {
         const uint8_t v = d[0];
         if (fkt == 0x401U || fkt == 0x501U || fkt == 0x502U) return; // periodic noise
@@ -1074,8 +1085,7 @@ struct BmwInputManager::Impl {
         const uint64_t now = mono_ms();
         if (fkt == 0x513U || fkt == 0x514U || fkt == 0x515U || fkt == 0x516U) {
             if (v == 0x01U) {
-                mfl_tel_ms        = now;
-                wheel_pending_key = 0;
+                mfl_tel_ms = now;
                 std::printf("[BMW-MFL] Dial button (fkt=0x%03X) -> leaving native BMW cluster Call History untouched\n", fkt);
             }
             return;
@@ -1086,20 +1096,22 @@ struct BmwInputManager::Impl {
         if (mfl_tel_ms > 0 && (now - mfl_tel_ms) < 10000ULL) return; // cluster Call History active
 
         if (fkt == 0xC30U) {
-            // BMW F-series thumb wheel (car-verified): rest = 0x7F, < 0x7F = DOWN (Next), > 0x7F = UP (Prev)
+            if (v == 0x7FU) return; // rest position
+            if (wheel_skip_ms > 0 && (now - wheel_skip_ms) < 350ULL) return;
+            wheel_skip_ms = now;
             if (v < 0x7FU) {
-                wheel_pending_key = AKEY_MEDIA_NEXT;
-                wheel_turn_ms     = now;
-            } else if (v > 0x7FU) {
-                wheel_pending_key = AKEY_MEDIA_PREVIOUS;
-                wheel_turn_ms     = now;
+                std::printf("[BMW-MFL] Thumb wheel DOWN (A2I mode) -> CLKEY_SEEK_ADD (16 Next)\n");
+                cbs.on_hard_key(CLKEY_SEEK_ADD);
+            } else {
+                std::printf("[BMW-MFL] Thumb wheel UP (A2I mode) -> CLKEY_SEEK_SUB (15 Prev)\n");
+                cbs.on_hard_key(CLKEY_SEEK_SUB);
             }
         } else if (fkt == 0xC31U) {
-            if (v != 0 && wheel_pending_key != 0 && wheel_turn_ms > 0 && (now - wheel_turn_ms) <= 4000ULL) {
-                const int key = wheel_pending_key;
-                wheel_turn_ms = now;
+            if (v != 0) {
+                mfl_media_paused = !mfl_media_paused;
+                const int key = mfl_media_paused ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
                 std::printf("[BMW-MFL] Thumb wheel PRESS (A2I mode) -> %s (%d)\n",
-                            (key == AKEY_MEDIA_NEXT) ? "MEDIA_NEXT" : "MEDIA_PREVIOUS", key);
+                            mfl_media_paused ? "CLKEY_MEDIA_STOP" : "CLKEY_MEDIA_START", key);
                 cbs.on_hard_key(key);
             }
         }
@@ -1108,10 +1120,10 @@ struct BmwInputManager::Impl {
     void check_ptt_hold_tick() {
         if (!ptt_down || ptt_fired) return;
         uint64_t now = mono_ms();
-        if (now >= ptt_down_ms && (now - ptt_down_ms) >= 650ULL) {
+        if (now >= ptt_down_ms && (now - ptt_down_ms) >= 750ULL) {
             ptt_fired = true;
             const bool streaming = cbs.is_streaming && cbs.is_streaming();
-            std::printf("[BMW-PTT] Steering-wheel voice button LONG-PRESS >=650ms -> waking Voice Assistant!\n");
+            std::printf("[BMW-PTT] Steering-wheel voice button LONG-PRESS >=750ms -> waking OPPO Xiaobu!\n");
             if (streaming && cbs.on_voice_button) {
                 cbs.on_voice_button(true);
             }
@@ -1137,15 +1149,15 @@ struct BmwInputManager::Impl {
         if (!cbs.on_hard_key) return;
         int steps = (delta > 0) ? delta : -delta;
         if (steps > 4) steps = 4;
-        int key = (delta > 0) ? AKEY_DPAD_RIGHT : AKEY_DPAD_LEFT;
-        std::printf("[BMW-KNOB] Rotary %+d -> HardKey %d x%d\n", delta, key, steps);
+        int key = (delta > 0) ? CLKEY_MOVE_RIGHT : CLKEY_MOVE_LEFT;
+        std::printf("[BMW-KNOB] Rotary %+d -> CarLife HardKey %d x%d\n", delta, key, steps);
         for (int i = 0; i < steps; ++i) {
             cbs.on_hard_key(key);
         }
     }
 
-    void on_tilt_press(int dpad_key) {
-        if (dpad_key <= 0) return;
+    void on_tilt_press(int cl_dir_key) {
+        if (cl_dir_key <= 0) return;
         const bool vis = cbs.is_overlay_visible && cbs.is_overlay_visible();
         if (!vis) return;
 
@@ -1153,17 +1165,17 @@ struct BmwInputManager::Impl {
         if (mode == 1 && cbs.on_touch_action) {
             const int pw = static_cast<int>(cfg.width > 0 ? cfg.width : 1280);
             const int ph = static_cast<int>(cfg.height > 0 ? cfg.height : 480);
-            if (dpad_key == AKEY_DPAD_UP)    cursor_y = clamp_int(cursor_y - 72, 16, ph - 16);
-            if (dpad_key == AKEY_DPAD_DOWN)  cursor_y = clamp_int(cursor_y + 72, 16, ph - 16);
-            if (dpad_key == AKEY_DPAD_LEFT)  cursor_x = clamp_int(cursor_x - 96, 16, pw - 16);
-            if (dpad_key == AKEY_DPAD_RIGHT) cursor_x = clamp_int(cursor_x + 96, 16, pw - 16);
-            std::printf("[BMW-KNOB] Virtual cursor tilt (%d) -> (%d,%d)\n", dpad_key, cursor_x, cursor_y);
+            if (cl_dir_key == CLKEY_MOVE_UP)    cursor_y = clamp_int(cursor_y - 72, 16, ph - 16);
+            if (cl_dir_key == CLKEY_MOVE_DOWN)  cursor_y = clamp_int(cursor_y + 72, 16, ph - 16);
+            if (cl_dir_key == CLKEY_MOVE_LEFT)  cursor_x = clamp_int(cursor_x - 96, 16, pw - 16);
+            if (cl_dir_key == CLKEY_MOVE_RIGHT) cursor_x = clamp_int(cursor_x + 96, 16, pw - 16);
+            std::printf("[BMW-KNOB] Virtual cursor tilt (%d) -> (%d,%d)\n", cl_dir_key, cursor_x, cursor_y);
             return;
         }
 
         if (cbs.on_hard_key) {
-            std::printf("[BMW-KNOB] Tilt -> HardKey %d\n", dpad_key);
-            cbs.on_hard_key(dpad_key);
+            std::printf("[BMW-KNOB] Tilt -> CarLife HardKey %d\n", cl_dir_key);
+            cbs.on_hard_key(cl_dir_key);
         }
     }
 
@@ -1181,10 +1193,9 @@ struct BmwInputManager::Impl {
         }
 
         if (cbs.on_hard_key) {
-            // OPPO Car+ (com.oplus.ocar) / ColorOS CarLife+ 0x68008 expects KEYCODE_ENTER (66) to confirm focused items
-            // (KEYCODE_DPAD_CENTER=23 produced no reaction on car tests).
-            std::printf("[BMW-KNOB] Center PUSH -> KEYCODE_ENTER (66)\n");
-            cbs.on_hard_key(AKEY_ENTER);
+            // Live-verified on BMW F35 + OPPO Car+ 17.32.4: Baidu CarLife 0x68008 KEYCODE_OK = 0x14 (20)!
+            std::printf("[BMW-KNOB] Center PUSH -> CLKEY_OK (20)\n");
+            cbs.on_hard_key(CLKEY_OK);
         }
     }
 
@@ -1198,17 +1209,19 @@ struct BmwInputManager::Impl {
                 std::printf("[BMW-KNOB] Console MENU pressed -> exiting fullscreen overlay to BMW ID6\n");
                 if (cbs.on_exit_to_idrive) cbs.on_exit_to_idrive();
                 break;
-            case 1: // BACK -> Navigate back inside OPPO Car+
-                std::printf("[BMW-KNOB] Console BACK pressed -> KEYCODE_BACK (4)\n");
-                if (cbs.on_hard_key) cbs.on_hard_key(AKEY_BACK);
+            case 1: // BACK -> Navigate back inside OPPO Car+ (Baidu CarLife KEYCODE_BACK = 0x0E = 14)
+                std::printf("[BMW-KNOB] Console BACK pressed -> CLKEY_BACK (14)\n");
+                if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_BACK);
                 break;
-            case 2: // OPTIONS -> Return to OPPO Car+ Home Dashboard
-                std::printf("[BMW-KNOB] Console OPTIONS pressed -> KEYCODE_HOME (3)\n");
-                if (cbs.on_hard_key) cbs.on_hard_key(AKEY_HOME);
+            case 2: // OPTIONS -> Return to OPPO Car+ Home Dashboard (Baidu CarLife KEYCODE_HOME = 0x01 = 1)
+                std::printf("[BMW-KNOB] Console OPTIONS pressed -> CLKEY_HOME (1)\n");
+                if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_HOME);
                 break;
             case 4: // MEDIA -> Play / Pause media inside OPPO Car+
-                std::printf("[BMW-KNOB] Console MEDIA pressed -> KEYCODE_MEDIA_PLAY_PAUSE (85)\n");
-                if (cbs.on_hard_key) cbs.on_hard_key(AKEY_MEDIA_PLAY_PAUSE);
+                mfl_media_paused = !mfl_media_paused;
+                std::printf("[BMW-KNOB] Console MEDIA pressed -> %s\n",
+                            mfl_media_paused ? "CLKEY_MEDIA_STOP (32)" : "CLKEY_MEDIA_START (31)");
+                if (cbs.on_hard_key) cbs.on_hard_key(mfl_media_paused ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START);
                 break;
             default:
                 break;
