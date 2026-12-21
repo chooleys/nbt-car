@@ -61,6 +61,10 @@ public:
     void stop_vr_mic_capture(const char* reason);
     bool is_vr_mic_active() const;
 
+    // True when CarLife+ currently owns the car's A2I Entertainment route (0x1d0 / 0xb8)
+    // False when audio stays on native BMW Bluetooth A2DP/AVRCP (preserving cluster song list)
+    bool is_a2i_route_active() const;
+
     // Periodic 1s timer tick (checks VR mic auto-timeout & idle audio route health)
     void on_timer_tick();
 

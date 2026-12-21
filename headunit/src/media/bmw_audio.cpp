@@ -652,6 +652,7 @@ struct BmwAudioEngine::Impl {
     // Ducking state (owned by playback worker thread)
     float                   media_duck_gain;
     uint64_t                last_tts_audible_ms;
+    unsigned                audible_pcm_streak;
 
     // Persistent Car Roof Microphone Uplink ("/output_mono_AirPlayUL", 16kHz mono)
     pthread_mutex_t         mic_mu;
@@ -684,6 +685,7 @@ struct BmwAudioEngine::Impl {
           tts_ring(kA2iRate44k * 6),       // 264,600 frames (~6.0s)
           media_duck_gain(1.0f),
           last_tts_audible_ms(0),
+          audible_pcm_streak(0),
           mic_handle(nullptr),
           mic_thread_started(false),
           mic_shutdown(false),
@@ -1220,19 +1222,38 @@ void BmwAudioEngine::shutdown() {
     impl_->initialized = false;
 }
 
+static bool pcm_has_audible_signal(const uint8_t* pcm_s16le, size_t byte_len) {
+    if (!pcm_s16le || byte_len < 4) return false;
+    const int16_t* s = reinterpret_cast<const int16_t*>(pcm_s16le);
+    const size_t n   = byte_len / 2U;
+    // Stride-sample quickly (every 4th sample) to keep CPU negligible while catching any real speech/music
+    const size_t step = (n > 256U) ? 4U : 1U;
+    for (size_t i = 0; i < n; i += step) {
+        int v = s[i];
+        if (v >= 16 || v <= -16) return true;
+    }
+    return false;
+}
+
 void BmwAudioEngine::on_session_started() {
     if (!impl_->initialized) init();
-    impl_->session_active = true;
+    impl_->session_active     = true;
+    impl_->audible_pcm_streak = 0;
     impl_->media_ring.clear();
     impl_->tts_ring.clear();
     impl_->media_rs.reset();
     impl_->tts_rs.reset();
-    // Open A2I Entertainment stream & request 0x1d0 route right away so dashboard volume knob works immediately!
-    impl_->ensure_playback_started();
+    // Demand-driven A2I routing: do NOT blindly steal audioconn 0x1d0 on connect!
+    // If the driver disabled "互联通道传输音频" in OPPO Car+ to use native BMW Bluetooth A2DP/AVRCP
+    // (which unlocks the F-series instrument cluster song list + thumb-wheel track selection),
+    // leaving 0x1d0 untouched keeps Bluetooth active. As soon as real audible CarLife+ PCM arrives,
+    // feed_media_pcm / feed_tts_pcm automatically opens /input_stereo_0 and requests 0x1d0.
+    std::printf("[BMW-AUDIO] Session started (demand-driven: native BMW BT/cluster preserved until CarLife+ PCM arrives)\n");
 }
 
 void BmwAudioEngine::on_session_ended() {
-    impl_->session_active = false;
+    impl_->session_active     = false;
+    impl_->audible_pcm_streak = 0;
     stop_vr_mic_capture("session ended");
     impl_->media_ring.clear();
     impl_->tts_ring.clear();
@@ -1244,11 +1265,8 @@ void BmwAudioEngine::configure_media(uint32_t sample_rate, uint32_t channels, ui
     (void)bits;
     impl_->media_rs.configure(sample_rate, channels, kA2iRate44k);
     impl_->media_ring.clear();
-    std::printf("[BMW-AUDIO] Configured MEDIA stream: %u Hz, %u ch -> 44100 Hz stereo\n",
+    std::printf("[BMW-AUDIO] Configured MEDIA stream: %u Hz, %u ch -> 44100 Hz stereo (awaiting audible PCM)\n",
                 impl_->media_rs.src_rate(), impl_->media_rs.src_ch());
-    if (impl_->session_active) {
-        impl_->ensure_playback_started();
-    }
 }
 
 void BmwAudioEngine::stop_media(bool pause_only) {
@@ -1260,6 +1278,14 @@ void BmwAudioEngine::stop_media(bool pause_only) {
 void BmwAudioEngine::feed_media_pcm(const uint8_t* pcm_s16le, size_t byte_len) {
     if (!pcm_s16le || byte_len < 2 || !impl_->initialized) return;
     if (!impl_->play_thread_started) {
+        if (!pcm_has_audible_signal(pcm_s16le, byte_len)) {
+            impl_->audible_pcm_streak = 0;
+            return;
+        }
+        if (++impl_->audible_pcm_streak < 2U) {
+            return;
+        }
+        std::printf("[BMW-AUDIO] Audible CarLife+ MEDIA PCM detected -> acquiring A2I /input_stereo_0 (0x1d0)\n");
         impl_->ensure_playback_started();
     }
     std::vector<int16_t> resampled;
@@ -1275,9 +1301,6 @@ void BmwAudioEngine::configure_tts(uint32_t sample_rate, uint32_t channels, uint
     impl_->tts_rs.configure(sample_rate, channels, kA2iRate44k);
     std::printf("[BMW-AUDIO] Configured TTS/Voice stream: %u Hz, %u ch -> 44100 Hz stereo (-12dB ducking)\n",
                 impl_->tts_rs.src_rate(), impl_->tts_rs.src_ch());
-    if (impl_->session_active) {
-        impl_->ensure_playback_started();
-    }
 }
 
 void BmwAudioEngine::stop_tts() {
@@ -1287,6 +1310,14 @@ void BmwAudioEngine::stop_tts() {
 void BmwAudioEngine::feed_tts_pcm(const uint8_t* pcm_s16le, size_t byte_len) {
     if (!pcm_s16le || byte_len < 2 || !impl_->initialized) return;
     if (!impl_->play_thread_started) {
+        if (!pcm_has_audible_signal(pcm_s16le, byte_len)) {
+            impl_->audible_pcm_streak = 0;
+            return;
+        }
+        if (++impl_->audible_pcm_streak < 2U) {
+            return;
+        }
+        std::printf("[BMW-AUDIO] Audible CarLife+ TTS PCM detected -> acquiring A2I /input_stereo_0 (0x1d0)\n");
         impl_->ensure_playback_started();
     }
     std::vector<int16_t> resampled;
@@ -1370,10 +1401,11 @@ void BmwAudioEngine::stop_vr_mic_capture(const char* reason) {
     impl_->voice_scenario.deactivate(reason ? reason : "VR stop");
     vr_guard_clear();
     if (was_active) {
-        std::printf("[BMW-MIC] VR microphone uplink STOPPED (%s, sent %llu chunks); refocusing 0x%x for voice reply\n",
+        const bool a2i_owned = impl_->play_thread_started;
+        std::printf("[BMW-MIC] VR microphone uplink STOPPED (%s, sent %llu chunks)%s\n",
                     reason ? reason : "VR", static_cast<unsigned long long>(chunks),
-                    static_cast<unsigned>(impl_->active_conn_id));
-        if (impl_->session_active) {
+                    a2i_owned ? "; refocusing A2I route for voice reply" : "; leaving native BMW BT audio intact");
+        if (impl_->session_active && a2i_owned) {
             impl_->request_audio_route(100, true);
         }
     }
@@ -1381,6 +1413,10 @@ void BmwAudioEngine::stop_vr_mic_capture(const char* reason) {
 
 bool BmwAudioEngine::is_vr_mic_active() const {
     return impl_->vr_mic_forwarding;
+}
+
+bool BmwAudioEngine::is_a2i_route_active() const {
+    return impl_->play_thread_started && (impl_->route_requested || impl_->route_granted);
 }
 
 void BmwAudioEngine::on_timer_tick() {

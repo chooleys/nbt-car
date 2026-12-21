@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.4-id6-universal (QNX 6.5.0 armv7 | Full1280x480NoBorder+A2IAudio0x1d0+VolOSD1285+MFLVoice)\n");
+            std::printf("nbt-carlinkd 1.0.5-id6-universal (QNX 6.5.0 armv7 | SmartBT/A2I+KnobEnter+WheelTurns+MFLVoice)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.4-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.5-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -461,6 +461,9 @@ int main(int argc, char** argv) {
     };
     input_cbs.is_streaming = [&carlife_hu, &session_state]() -> bool {
         return carlife_hu.is_streaming() || session_state == carlink::STATE_STREAMING;
+    };
+    input_cbs.is_a2i_audio_active = [&bmw_audio]() -> bool {
+        return bmw_audio.is_a2i_route_active();
     };
     input_cbs.on_touch_action = [&carlife_hu](int act, int x0, int y0, int x1, int y1) {
         carlife_hu.send_touch_action(act, x0, y0, x1, y1);
@@ -735,7 +738,7 @@ int main(int argc, char** argv) {
                         }
                         if (msg.arg1 != 0) {
                             int cl_key = -1;
-                            if (msg.arg0 == carlink::KEY_IDRIVE_PUSH) cl_key = 23; // DPAD_CENTER
+                            if (msg.arg0 == carlink::KEY_IDRIVE_PUSH) cl_key = 66; // KEYCODE_ENTER
                             else if (msg.arg0 == carlink::KEY_IDRIVE_BACK) cl_key = 4; // BACK
                             else if (msg.arg0 == carlink::KEY_IDRIVE_MENU) cl_key = 3; // HOME
                             else if (msg.arg0 == carlink::KEY_MFL_NEXT) cl_key = 87; // MEDIA_NEXT
