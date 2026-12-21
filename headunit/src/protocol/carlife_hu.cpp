@@ -1744,8 +1744,8 @@ bool CarlifeHuServer::send_touch(int action, int panel_x, int panel_y) {
 bool CarlifeHuServer::trigger_voice_assistant(bool overlay_visible) {
     if (!impl_->session_active) return false;
 
-    // 1) Send Android KEYCODE_VOICE_ASSIST (231) over AES-encrypted 0x68008 HardKey
-    bool ok_key = send_hard_key(231);
+    // 1) Send Baidu CarLife KEYCODE_VR_START (0x21 = 33) over AES-encrypted 0x68008 HardKey
+    bool ok_key = send_hard_key(0x21);
 
     // 2) Also tap the OPPO Car+ Xiaobu / Breeno Voice Assistant Orb directly in stream coordinates
     //    when CarLife+ is visible on screen (widescreen dock: x=34, y=stream_h-84 -> (34,396) on 1280x480;
@@ -1779,9 +1779,8 @@ bool CarlifeHuServer::trigger_voice_assistant(bool overlay_visible) {
         std::printf("[CARLIFE-VR] Woke OPPO Car+ Xiaobu Voice Assistant: HardKey(231)=%s + OrbTap(%d,%d %s)=%s\n",
                     ok_key ? "OK" : "FAIL", vx, vy, enc ? "AES" : "plain", ok_tap ? "OK" : "FAIL");
     } else {
-        // Minimized in background: also send KEYCODE_SEARCH (84) fallback
-        send_hard_key(84);
-        std::printf("[CARLIFE-VR] Woke Voice Assistant in background (HardKey 231+84)\n");
+        std::printf("[CARLIFE-VR] Woke Voice Assistant in background (CLKEY_VR_START 0x21 -> %s)\n",
+                    ok_key ? "OK" : "FAIL");
     }
     return ok_key || ok_tap;
 }
