@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.7-id6-universal (QNX 6.5.0 armv7 | ContinuousWheel+DialGuard+MutePause)\n");
+            std::printf("nbt-carlinkd 1.0.8-id6-universal (QNX 6.5.0 armv7 | MediaMapKeys+6WAClusterNavHUD)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.7-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.8-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -319,7 +319,15 @@ int main(int argc, char** argv) {
     int rtp_tcp_fd = -1;
     bool rvc_preempted = false;
     bool hmi_foreground = false;
+    uint64_t console_stay_until_ms = 0;
     carlink::SessionState session_state = carlink::STATE_IDLE;
+    auto now_mono_ms = []() -> uint64_t {
+        struct timespec ts;
+        if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec / 1000000L);
+        }
+        return static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
+    };
 
     // Primary universal ID6 hardware H.264 decoder via QNX Screen wingrp + mm-renderer + mdevpush
     carlink::media::MmrVideoSink video_renderer;
@@ -394,14 +402,17 @@ int main(int argc, char** argv) {
     carlink::protocol::UsbCarlinkManager usb_mgr(cfg, usb_cbs);
     usb_mgr.start();
 
+    // Forward pointer so CarLife+ nav & disconnect callbacks can update/clear BMW 6WA cluster
+    carlink::BmwInputManager* bmw_input_ptr = nullptr;
+
     // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (Auto-Connect + Beacon :17239)
     carlink::protocol::CarlifeHuCallbacks carlife_cbs;
-    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &bmw_audio, &set_projection_visible, &rvc_preempted, &hmi_foreground](
+    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &bmw_audio, &set_projection_visible, &rvc_preempted, &hmi_foreground, &bmw_input_ptr](
                                        carlink::SessionState st, const std::string& info) {
         session_state = st;
         push_hmi_status(hmi_fd, st, info);
         if (st == carlink::STATE_STREAMING) {
-            // Auto-present fullscreen CarLife+ & activate BMW Entertainment 0x1d0 audio immediately!
+            // Auto-present fullscreen CarLife+ & activate demand-driven BMW audio
             hmi_foreground = true;
             bmw_audio.on_session_started();
             video_renderer.ensure_mmr_connected();
@@ -409,6 +420,7 @@ int main(int argc, char** argv) {
                 set_projection_visible(true);
             }
         } else if (st == carlink::STATE_IDLE) {
+            if (bmw_input_ptr) bmw_input_ptr->clear_cluster_nav();
             bmw_audio.on_session_ended();
             video_renderer.release_session();
             set_projection_visible(false);
@@ -445,6 +457,11 @@ int main(int argc, char** argv) {
             bmw_audio.stop_vr_mic_capture("CarLife 0x10023 VR end");
         }
     };
+    carlife_cbs.on_nav_turn_info = [&bmw_input_ptr](const carlink::protocol::CarlifeNavTurnInfo& nav) {
+        if (bmw_input_ptr) {
+            bmw_input_ptr->update_cluster_nav(nav.active, nav.action, nav.remain_dist_m, nav.road_name);
+        }
+    };
     carlink::protocol::CarlifeHuServer carlife_hu(cfg, carlife_cbs);
     bmw_audio.set_mic_callback([&carlife_hu](const uint8_t* pcm, size_t len) {
         carlife_hu.send_vr_mic_pcm(pcm, len);
@@ -471,9 +488,14 @@ int main(int argc, char** argv) {
     input_cbs.on_hard_key = [&carlife_hu](int kc) {
         carlife_hu.send_hard_key(kc);
     };
-    input_cbs.on_exit_to_idrive = [&hmi_foreground, &set_projection_visible]() {
+    input_cbs.on_exit_to_idrive = [&hmi_foreground, &set_projection_visible, &console_stay_until_ms]() {
+        console_stay_until_ms = 0;
         hmi_foreground = false;
         set_projection_visible(false);
+    };
+    input_cbs.on_console_app_key = [&console_stay_until_ms, &now_mono_ms](int /*slot*/) {
+        // Keep CarLife+ fullscreen for 2.2s after console MEDIA/NAV/MAP press even if HmiMain3D switches underneath
+        console_stay_until_ms = now_mono_ms() + 2200ULL;
     };
     input_cbs.on_volume_changed = [&volume_osd](int pct) {
         volume_osd.set_volume_percent(pct);
@@ -482,6 +504,7 @@ int main(int argc, char** argv) {
         carlife_hu.trigger_voice_assistant(video_renderer.is_visible());
     };
     carlink::BmwInputManager bmw_input(cfg, hu_prof.has_touchscreen, input_cbs);
+    bmw_input_ptr = &bmw_input;
     bmw_input.start();
 
     // Wire WFD RTSP M1-M7 Sink Engine
@@ -696,10 +719,15 @@ int main(int argc, char** argv) {
                         }
                         break;
                     case carlink::IPC_HMI_HIDE:
+                        if (!rvc_preempted && console_stay_until_ms > 0 && now_mono_ms() < console_stay_until_ms) {
+                            std::printf("[DAEMON] Ignoring HMI_HIDE right after console MEDIA/NAV/MAP press\n");
+                            break;
+                        }
                         hmi_foreground = false;
                         set_projection_visible(false);
                         break;
                     case carlink::IPC_HMI_RVC_PREEMPT:
+                        console_stay_until_ms = 0;
                         rvc_preempted = true;
                         set_projection_visible(false); // Immediate safety yield!
                         ucar_session.send_video_focus(false);

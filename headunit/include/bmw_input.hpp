@@ -28,6 +28,9 @@ struct BmwInputCallbacks {
     // Driver pressed physical MENU on iDrive console while CarLife+ is on screen -> exit to native ID6
     std::function<void()> on_exit_to_idrive;
 
+    // Driver pressed console MEDIA(4) / NAV(5) / MAP(6) while CarLife+ is visible -> keep CarLife+ on screen
+    std::function<void(int slot)> on_console_app_key;
+
     // BMW AudioMaster amplifier volume changed (MOST FBlock 0x20 fkt 0x0C08) -> 0..100%
     std::function<void(int volume_pct)> on_volume_changed;
 
@@ -55,8 +58,12 @@ public:
     bool start();
     void stop();
 
-    // Periodic timer tick (fires instant long-press feedback while steering-wheel PTT is held >= 650ms)
+    // Periodic timer tick (fires instant long-press feedback & 6WA cluster nav auto-timeout)
     void on_timer_tick();
+
+    // Update or clear BMW F-series 6WA half-LCD instrument cluster Turn-by-Turn navigation (MOST FB 82/00)
+    void update_cluster_nav(bool active, int32_t action, int32_t remain_dist_m, const std::string& road_name);
+    void clear_cluster_nav();
 
     // Read-only diagnostic check for Colibry DSI symbols & UDP 30567 availability
     static bool probe_input(std::string* out_report);

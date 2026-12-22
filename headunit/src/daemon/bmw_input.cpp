@@ -1,4 +1,5 @@
 #include "bmw_input.hpp"
+#include "bmw_6wa_hud.hpp"
 
 #include <arpa/inet.h>
 #include <cstdio>
@@ -33,6 +34,8 @@ static const char* const kTouchPeerPath   = "/var/opt/carlink/touch-peer";
 //   0x21 (33) = VR_START
 enum CarLifeHardKeyCode {
     CLKEY_HOME        = 0x01,
+    CLKEY_MEDIA       = 0x08,
+    CLKEY_NAVI        = 0x0A,
     CLKEY_BACK        = 0x0E,
     CLKEY_SEEK_SUB    = 0x0F,
     CLKEY_SEEK_ADD    = 0x10,
@@ -446,12 +449,14 @@ void put_dsi_string(std::vector<uint8_t>& v, const char* s) {
     while ((v.size() % 4U) != 0U) v.push_back(0);
 }
 
-// MOSTSubSystem.DSYSMOSTServer 4.5 observe-only protocol IDs
+// MOSTSubSystem.DSYSMOSTServer 4.5 protocol IDs (observe inputs + HUDTerminal FB 82/00 drawing)
 static const uint32_t kReqRegisterDevCtrls = 0x1U;
+static const uint32_t kReqProcessMessage   = 0x2U;
 static const uint32_t kReqRegisterClient   = 0xFU;
 static const uint32_t kInfoClientResponse  = 0x80000000U;
 static const uint32_t kInfoMessage         = 0x80000001U;
 static const uint32_t kAttrCommState       = 0xC0000000U;
+static const uint32_t kAttrRegistry        = 0xC0000001U;
 static const uint32_t kClientSubscriptions[] = {
     0xC0000002U, 0xC0000003U, 0xC0000001U, 0x80000001U, 0x80000002U,
     0x80000003U, 0x80000004U, 0x80000005U, 0x80000006U, 0x80000007U
@@ -486,13 +491,40 @@ struct BmwInputManager::Impl {
     pthread_t         touch_thread;
     bool              touch_thread_started;
 
-    // Colibry DSI MOST observer state
+    // Colibry DSI MOST client state
     void*             dsi_conn;
     char*             dsi_cli;
     void**            dsi_vtbl;
     volatile bool     dsi_attached;
     int               most_stage;
+    uint32_t          most_client_id;
+    uint16_t          most_self_addr;
     pthread_mutex_t   dsi_send_mu;
+
+    // BMW F-series 6WA half-LCD instrument cluster HUDTerminal (MOST FB 82/00) state
+    pthread_mutex_t   hud_mu;
+    uint16_t          hud_host_addr;         // Ring node hosting 82/00 (0x0100..0x0FFF), 0 if none
+    uint32_t          hud_tag_seq;
+    bool              hud_factory_nav;       // True while BMW factory navigation is using 82/00
+    uint64_t          hud_factory_last_ms;
+    bool              hud_panel_on;
+    uint16_t          hud_visible_buf;       // 5 or 6 (6 is visible at rest)
+    int               hud_canvas_w;
+    int               hud_canvas_h;
+    bool              hud_size_queried;
+    bool              hud_allow_unicode;     // Auto-falls back to ASCII if 6WA rejects CJK text
+    int               hud_last_turn_kind;
+    std::string       hud_last_dist_num;
+    std::string       hud_last_dist_unit;
+    std::string       hud_last_street;
+    uint64_t          hud_last_update_ms;
+    struct RecentHudCall {
+        uint16_t fkt;
+        uint16_t handle;
+        uint64_t ms;
+    };
+    RecentHudCall     hud_recent[64];
+    int               hud_recent_idx;
 
     // CCS35up & CCS rotary / button state
     int               ccs35_inst; // auto-latched front controller instance (e.g. 0x03, 0x10, 0x05)
@@ -542,6 +574,21 @@ struct BmwInputManager::Impl {
           dsi_vtbl(nullptr),
           dsi_attached(false),
           most_stage(0),
+          most_client_id(0xffffffffU),
+          most_self_addr(0),
+          hud_host_addr(0),
+          hud_tag_seq(1),
+          hud_factory_nav(false),
+          hud_factory_last_ms(0),
+          hud_panel_on(false),
+          hud_visible_buf(hud6wa::kHandleBufB),
+          hud_canvas_w(176),
+          hud_canvas_h(126),
+          hud_size_queried(false),
+          hud_allow_unicode(true),
+          hud_last_turn_kind(-1),
+          hud_last_update_ms(0),
+          hud_recent_idx(0),
           ccs35_inst(-1),
           last_pos(-1),
           tilt_key(0),
@@ -568,10 +615,13 @@ struct BmwInputManager::Impl {
           cursor_y(static_cast<int>((c.height > 0 ? c.height : 480) / 2)) {
         std::memset(slot_down, 0, sizeof(slot_down));
         std::memset(ccs_slot_down, 0, sizeof(ccs_slot_down));
+        std::memset(hud_recent, 0, sizeof(hud_recent));
         pthread_mutex_init(&dsi_send_mu, nullptr);
+        pthread_mutex_init(&hud_mu, nullptr);
     }
 
     ~Impl() {
+        pthread_mutex_destroy(&hud_mu);
         pthread_mutex_destroy(&dsi_send_mu);
     }
 
@@ -928,9 +978,42 @@ struct BmwInputManager::Impl {
     }
 
     void handle_most_dsi_data(uint32_t id, const uint8_t* p, uint32_t len) {
+        if (id == kAttrRegistry && p && len >= 4) {
+            uint32_t count = rd_le32(p);
+            if (count > 0 && count <= 1024U && 4U + count * 4U <= len) {
+                uint16_t found_hud = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint8_t* e = p + 4U + i * 4U;
+                    uint16_t addr = rd_le16(e);
+                    uint16_t key  = rd_le16(e + 2);
+                    if (key == 0x8200U && addr >= 0x0100U && addr <= 0x0FFFU) {
+                        found_hud = addr;
+                        break;
+                    }
+                }
+                pthread_mutex_lock(&hud_mu);
+                bool changed = (found_hud != hud_host_addr);
+                hud_host_addr = found_hud;
+                if (changed) {
+                    hud_size_queried = false;
+                    hud_factory_nav  = false;
+                    hud_panel_on     = false;
+                    hud_visible_buf  = hud6wa::kHandleBufB;
+                    hud_last_turn_kind = -1;
+                }
+                pthread_mutex_unlock(&hud_mu);
+                if (changed && found_hud != 0) {
+                    std::printf("[BMW-6WA] Discovered 6WA/HUDTerminal (FB 82/00) at MOST node 0x%04X\n", found_hud);
+                }
+            }
+            return;
+        }
+
         if (id == kInfoClientResponse && p && len >= 6) {
             uint32_t client_id = rd_le32(p);
             uint16_t dev_id    = rd_le16(p + 4);
+            most_client_id     = client_id;
+            most_self_addr     = dev_id;
             std::printf("[BMW-MOST] Registered clientId=%u deviceId=0x%04X\n", client_id, dev_id);
             if (client_id == 0xffffffffU || most_stage >= 2) return;
             most_stage = 2;
@@ -950,7 +1033,7 @@ struct BmwInputManager::Impl {
             }
             while ((req.size() % 4U) != 0U) req.push_back(0);
             dsi_send_request(kReqRegisterDevCtrls, req);
-            std::printf("[BMW-MOST] Subscribed iDrive (0xE5) + MFL/Panel (0x1501/02/0C) + AudioMaster (0x2000)\n");
+            std::printf("[BMW-MOST] Subscribed iDrive (0xE5) + MFL/Panel (0x1501/02/0C) + AudioMaster (0x2000) + 6WA Registry\n");
             return;
         }
 
@@ -959,6 +1042,8 @@ struct BmwInputManager::Impl {
         uint32_t var_val = rd_le32(p + 8);
         if (var_tag == 2U && var_val >= 4U && var_val <= 9U) return; // Ignore kTxStatus
 
+        uint16_t dst     = rd_le16(p + 12);
+        uint16_t src     = rd_le16(p + 14);
         uint8_t  fblock  = p[16];
         uint8_t  inst    = p[17];
         uint16_t fkt     = rd_le16(p + 18);
@@ -967,7 +1052,12 @@ struct BmwInputManager::Impl {
         if (pay_len > len - 32U) return;
         const uint8_t* d = p + 32;
 
-        if (op != 0x0CU) return; // Only observe Status (0xC) messages
+        if (fblock == hud6wa::kHudFBlock && inst == hud6wa::kHudInst) {
+            handle_hud82_message(dst, src, fkt, op, d, pay_len);
+            return;
+        }
+
+        if (op != 0x0CU) return; // Only observe Status (0xC) messages for inputs/volume
 
         if (fblock == 0x15U) {
             handle_mfl_status(inst, fkt, d, pay_len);
@@ -1383,11 +1473,17 @@ struct BmwInputManager::Impl {
                 std::printf("[BMW-KNOB] Console OPTIONS pressed -> CLKEY_HOME (1)\n");
                 if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_HOME);
                 break;
-            case 4: // MEDIA -> Play / Pause media inside OPPO Car+
-                mfl_media_paused = !mfl_media_paused;
-                std::printf("[BMW-KNOB] Console MEDIA pressed -> %s\n",
-                            mfl_media_paused ? "CLKEY_MEDIA_STOP (32)" : "CLKEY_MEDIA_START (31)");
-                if (cbs.on_hard_key) cbs.on_hard_key(mfl_media_paused ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START);
+            case 4: // MEDIA -> Open Music App (e.g. NetEase Cloud Music) inside OPPO Car+
+                std::printf("[BMW-KNOB] Console MEDIA pressed -> CLKEY_MEDIA (8) [keep CarLife+ visible]\n");
+                if (cbs.on_console_app_key) cbs.on_console_app_key(4);
+                if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_MEDIA);
+                break;
+            case 5: // NAV -> Open Navigation / Map App inside OPPO Car+
+            case 6: // MAP -> Open Navigation / Map App inside OPPO Car+
+                std::printf("[BMW-KNOB] Console %s pressed -> CLKEY_NAVI (10) [keep CarLife+ visible]\n",
+                            slot == 5 ? "NAV" : "MAP");
+                if (cbs.on_console_app_key) cbs.on_console_app_key(slot);
+                if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_NAVI);
                 break;
             default:
                 break;
@@ -1487,6 +1583,221 @@ struct BmwInputManager::Impl {
         }
     }
 
+    // ---- BMW F-Series 6WA Half-LCD Cluster HUDTerminal (MOST FB 82/00) ----
+    bool hud_is_recent_copy_locked(uint16_t fkt, uint16_t handle, uint64_t now) const {
+        for (int i = 0; i < 64; ++i) {
+            if (hud_recent[i].ms > 0 && hud_recent[i].fkt == fkt && hud_recent[i].handle == handle &&
+                now >= hud_recent[i].ms && (now - hud_recent[i].ms) <= 1500ULL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void handle_hud82_message(uint16_t dst, uint16_t src, uint16_t fkt, uint8_t op,
+                              const uint8_t* d, size_t n) {
+        const uint64_t now = mono_ms();
+        pthread_mutex_lock(&hud_mu);
+        const uint16_t host = hud_host_addr;
+        const uint16_t self = most_self_addr;
+        if (host == 0 || (src != host && dst != host)) {
+            pthread_mutex_unlock(&hud_mu);
+            return;
+        }
+        // Answer directly to us (ResultAck 0x0D or ErrorAck 0x09)
+        if (self != 0 && dst == self) {
+            if (op == 0x0DU && fkt == hud6wa::kFktGetSize && n >= 6) {
+                int w = static_cast<int>(hud6wa::rd_be16(d + 2));
+                int h = static_cast<int>(hud6wa::rd_be16(d + 4));
+                if (w >= 40 && h >= 40 && w <= 400 && h <= 300) {
+                    hud_canvas_w = w;
+                    hud_canvas_h = h;
+                    std::printf("[BMW-6WA] Cluster ImageGetSize -> %dx%d\n", w, h);
+                }
+            } else if (op == 0x09U && fkt == hud6wa::kFktTextareaSetText && n >= 2) {
+                uint16_t h = hud6wa::rd_be16(d);
+                if (h == hud6wa::kHandleStreet && hud_allow_unicode) {
+                    hud_allow_unicode = false;
+                    std::printf("[BMW-6WA] Cluster rejected Unicode road name on h2 -> falling back to ASCII\n");
+                }
+            }
+            pthread_mutex_unlock(&hud_mu);
+            return;
+        }
+
+        // Ignore KOMBI's echo copy of our own recent call to BMW factory nav's address
+        if (op == 0x0DU && n >= 2 && hud_is_recent_copy_locked(fkt, hud6wa::rd_be16(d), now)) {
+            pthread_mutex_unlock(&hud_mu);
+            return;
+        }
+
+        // Otherwise, BMW factory navigation is actively using FB 82/00 -> yield immediately!
+        if (fkt == hud6wa::kFktSetVisibility && n >= 3 && hud6wa::rd_be16(d) == hud6wa::kHandleFrame && d[2] == 0) {
+            hud_factory_last_ms = now;
+        } else if (fkt == hud6wa::kFktSetVisibility || fkt == hud6wa::kFktSwitchVisibility ||
+                   fkt == hud6wa::kFktAddPolygon || fkt == hud6wa::kFktTextareaSetText) {
+            if (!hud_factory_nav) {
+                std::printf("[BMW-6WA] Factory BMW navigation detected on FB 82/00 -> yielding cluster\n");
+            }
+            hud_factory_nav     = true;
+            hud_panel_on        = false;
+            hud_factory_last_ms = now;
+        }
+        pthread_mutex_unlock(&hud_mu);
+    }
+
+    bool send_hud_call_locked(uint16_t fkt, const std::vector<uint8_t>& payload) {
+        if (!dsi_attached || most_client_id == 0xffffffffU || most_self_addr == 0) return false;
+        if (hud_host_addr < 0x0100U || hud_host_addr > 0x0FFFU || payload.size() < 2) return false;
+        uint16_t h = hud6wa::rd_be16(payload.data());
+        if (!hud6wa::is_allowed_handle(h)) return false;
+        if (fkt == hud6wa::kFktSwitchVisibility) {
+            if (payload.size() < 4 || !hud6wa::is_allowed_handle(hud6wa::rd_be16(payload.data() + 2))) return false;
+        }
+
+        const uint64_t now = mono_ms();
+        hud_recent[hud_recent_idx].fkt    = fkt;
+        hud_recent[hud_recent_idx].handle = h;
+        hud_recent[hud_recent_idx].ms     = now;
+        hud_recent_idx = (hud_recent_idx + 1) % 64;
+
+        std::vector<uint8_t> req;
+        put_le32(req, most_client_id);
+        put_le32(req, 0U);                 // txType = 0
+        put_le32(req, 1U);                 // varTag = 1 (TXControl)
+        put_le32(req, 0U);                 // varVal = 0
+        put_le16(req, hud_host_addr);      // dst = 6WA KOMBI MOST node
+        put_le16(req, most_self_addr);     // src = our registered MOST deviceId
+        req.push_back(hud6wa::kHudFBlock); // fblock = 0x82
+        req.push_back(hud6wa::kHudInst);   // inst   = 0x00
+        put_le16(req, fkt);
+        req.push_back(0x06U);              // opType = StartResultAck (6)
+        req.push_back(0); req.push_back(0); req.push_back(0); // pad[3]
+        put_le32(req, hud_tag_seq++);      // hdrTag
+        put_le32(req, static_cast<uint32_t>(payload.size()));
+        req.insert(req.end(), payload.begin(), payload.end());
+        return dsi_send_request(kReqProcessMessage, req);
+    }
+
+    void update_cluster_nav(bool active, int32_t action, int32_t remain_dist_m, const std::string& road_name) {
+        if (!active) {
+            clear_cluster_nav();
+            return;
+        }
+        pthread_mutex_lock(&hud_mu);
+        if (hud_host_addr == 0 || hud_factory_nav) {
+            pthread_mutex_unlock(&hud_mu);
+            return;
+        }
+        const uint64_t now = mono_ms();
+        hud_last_update_ms = now;
+
+        if (!hud_size_queried) {
+            hud_size_queried = true;
+            send_hud_call_locked(hud6wa::kFktGetSize, hud6wa::pl_get_size(hud6wa::kHandleBufA));
+        }
+
+        const hud6wa::TurnKind kind = hud6wa::map_carlife_action(action);
+        std::string dist_num, dist_unit;
+        hud6wa::format_distance(remain_dist_m, &dist_num, &dist_unit);
+
+        const bool first_show   = !hud_panel_on;
+        const bool turn_changed = first_show || (static_cast<int>(kind) != hud_last_turn_kind);
+        const bool num_changed  = first_show || (dist_num != hud_last_dist_num);
+        const bool unit_changed = first_show || (dist_unit != hud_last_dist_unit);
+        const bool road_changed = first_show || (road_name != hud_last_street);
+
+        if (turn_changed) {
+            const uint16_t shown  = hud_visible_buf;
+            const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
+            const hud6wa::Rect box = hud6wa::fit_glyph_box(hud_canvas_w, hud_canvas_h);
+            const auto polys = hud6wa::build_turn_polygons(kind, box);
+
+            send_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden));
+            send_hud_call_locked(hud6wa::kFktSetFillColor, hud6wa::pl_handle_u8(hidden, hud6wa::kHudFillColorFactory));
+            send_hud_call_locked(hud6wa::kFktSetFillMode, hud6wa::pl_handle_u8(hidden, 1U));
+            for (size_t i = 0; i < polys.size(); ++i) {
+                send_hud_call_locked(hud6wa::kFktAddPolygon,
+                                     hud6wa::pl_add_polygon(hidden, static_cast<uint16_t>(i), polys[i]));
+            }
+            send_hud_call_locked(hud6wa::kFktSwitchVisibility, hud6wa::pl_switch_visibility(shown, hidden));
+            send_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(shown));
+            hud_visible_buf    = hidden;
+            hud_last_turn_kind = static_cast<int>(kind);
+        }
+
+        if (first_show) {
+            send_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, true));
+            send_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleStreet, true));
+            send_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleDistance, true));
+            send_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleUnit, true));
+            hud_panel_on = true;
+            std::printf("[BMW-6WA] Cluster guidance ON (node=0x%04X, kind=%d, %s %s, road='%s')\n",
+                        hud_host_addr, static_cast<int>(kind), dist_num.c_str(), dist_unit.c_str(), road_name.c_str());
+        }
+
+        if (road_changed) {
+            send_hud_call_locked(hud6wa::kFktTextareaSetText,
+                                 hud6wa::pl_set_text(hud6wa::kHandleStreet, road_name, hud_allow_unicode));
+            hud_last_street = road_name;
+        }
+        if (num_changed) {
+            send_hud_call_locked(hud6wa::kFktTextareaSetText,
+                                 hud6wa::pl_set_text(hud6wa::kHandleDistance, dist_num, false, 8));
+            hud_last_dist_num = dist_num;
+        }
+        if (unit_changed) {
+            send_hud_call_locked(hud6wa::kFktTextareaSetText,
+                                 hud6wa::pl_set_text(hud6wa::kHandleUnit, dist_unit, false, 4));
+            hud_last_dist_unit = dist_unit;
+        }
+        pthread_mutex_unlock(&hud_mu);
+    }
+
+    void clear_cluster_nav() {
+        pthread_mutex_lock(&hud_mu);
+        if (hud_host_addr == 0 || !hud_panel_on || hud_factory_nav) {
+            hud_panel_on       = false;
+            hud_last_turn_kind = -1;
+            pthread_mutex_unlock(&hud_mu);
+            return;
+        }
+        send_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, false));
+        send_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hud6wa::kHandleBufA));
+        send_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hud6wa::kHandleBufB));
+        send_hud_call_locked(hud6wa::kFktSwitchVisibility,
+                             hud6wa::pl_switch_visibility(hud6wa::kHandleBufA, hud6wa::kHandleBufB));
+        send_hud_call_locked(hud6wa::kFktTextareaSetText, hud6wa::pl_set_text(hud6wa::kHandleStreet, "", false));
+        send_hud_call_locked(hud6wa::kFktTextareaSetText, hud6wa::pl_set_text(hud6wa::kHandleDistance, "", false));
+        send_hud_call_locked(hud6wa::kFktTextareaSetText, hud6wa::pl_set_text(hud6wa::kHandleUnit, "", false));
+        send_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleStreet, false));
+        hud_panel_on       = false;
+        hud_visible_buf    = hud6wa::kHandleBufB;
+        hud_last_turn_kind = -1;
+        hud_last_dist_num.clear();
+        hud_last_dist_unit.clear();
+        hud_last_street.clear();
+        std::printf("[BMW-6WA] Cluster guidance cleared cleanly\n");
+        pthread_mutex_unlock(&hud_mu);
+    }
+
+    void check_hud_timeout_tick() {
+        const uint64_t now = mono_ms();
+        bool should_clear = false;
+        pthread_mutex_lock(&hud_mu);
+        if (hud_factory_nav && hud_factory_last_ms > 0 && (now - hud_factory_last_ms) > 8000ULL) {
+            hud_factory_nav = false;
+            std::printf("[BMW-6WA] Factory BMW navigation quiet >8s -> cluster available again\n");
+        }
+        if (hud_panel_on && hud_last_update_ms > 0 && (now - hud_last_update_ms) > 45000ULL) {
+            should_clear = true;
+        }
+        pthread_mutex_unlock(&hud_mu);
+        if (should_clear) {
+            clear_cluster_nav();
+        }
+    }
+
     bool start_most_observer() {
 #ifdef __QNX_NBT_EVO__
         std::string err;
@@ -1551,6 +1862,7 @@ bool BmwInputManager::start() {
 
 void BmwInputManager::stop() {
     if (!impl_->running) return;
+    impl_->clear_cluster_nav();
     impl_->running = false;
     if (Impl::s_active_instance == impl_) {
         Impl::s_active_instance = nullptr;
@@ -1564,6 +1876,20 @@ void BmwInputManager::stop() {
 void BmwInputManager::on_timer_tick() {
     if (impl_ && impl_->running) {
         impl_->check_ptt_hold_tick();
+        impl_->check_hud_timeout_tick();
+    }
+}
+
+void BmwInputManager::update_cluster_nav(bool active, int32_t action, int32_t remain_dist_m,
+                                         const std::string& road_name) {
+    if (impl_ && impl_->running) {
+        impl_->update_cluster_nav(active, action, remain_dist_m, road_name);
+    }
+}
+
+void BmwInputManager::clear_cluster_nav() {
+    if (impl_) {
+        impl_->clear_cluster_nav();
     }
 }
 

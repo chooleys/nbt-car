@@ -73,6 +73,10 @@ static const uint32_t kMsgTouchUp          = 0x68003U;
 static const uint32_t kMsgTouchMove        = 0x68004U;
 static const uint32_t kMsgHardKey          = 0x68008U;
 
+static const uint32_t kRxNaviStart         = 0x1001eU;
+static const uint32_t kRxNaviStop          = 0x1001fU;
+static const uint32_t kRxNaviNextTurn      = 0x10020U;
+static const uint32_t kRxNaviAssistant     = 0x10021U;
 static const uint32_t kRxMicRecordEnd      = 0x10023U;
 static const uint32_t kRxMicRecordRecog    = 0x10024U;
 
@@ -899,6 +903,92 @@ struct CarlifeHuServer::Impl {
         return std::string("2.0;") + hex_preview(rnd, sizeof(rnd), sizeof(rnd));
     }
 
+    void parse_and_emit_nav_turn(uint32_t msg_id, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+        CarlifeNavTurnInfo info;
+        info.active        = true;
+        info.action        = 1;
+        info.next_turn     = 0;
+        info.total_dist_m  = 0;
+        info.remain_dist_m = 0;
+
+        size_t pos = 0;
+        bool parsed_any = false;
+        while (pos < plain.size()) {
+            uint64_t tag = 0;
+            if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
+            uint32_t fn = static_cast<uint32_t>(tag >> 3);
+            uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
+            if (wt == 0) {
+                uint64_t val = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, val)) break;
+                parsed_any = true;
+                int32_t sv = static_cast<int32_t>(val);
+                if (fn == 1) info.action = sv;
+                else if (fn == 2) info.next_turn = sv;
+                else if (fn == 4) info.total_dist_m = sv;
+                else if (fn == 5) info.remain_dist_m = sv;
+            } else if (wt == 2) {
+                uint64_t slen = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
+                parsed_any = true;
+                if (fn == 3 && slen > 0 && slen <= 128) {
+                    info.road_name.assign(reinterpret_cast<const char*>(plain.data() + pos), static_cast<size_t>(slen));
+                }
+                pos += static_cast<size_t>(slen);
+            } else if (wt == 5) {
+                if (pos + 4 > plain.size()) break;
+                pos += 4;
+            } else if (wt == 1) {
+                if (pos + 8 > plain.size()) break;
+                pos += 8;
+            } else {
+                break;
+            }
+        }
+        // In some CarLife variants, field 2 (nextTurn) carries next-turn distance (m) while field 5 is 0
+        if (info.remain_dist_m <= 0 && info.next_turn > 0) {
+            info.remain_dist_m = info.next_turn;
+        }
+        std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm road='%s' (%s)\n",
+                    msg_id, info.action, info.next_turn, info.remain_dist_m, info.total_dist_m,
+                    info.road_name.c_str(), parsed_any ? "OK" : "empty");
+        if (parsed_any && cbs.on_nav_turn_info) {
+            cbs.on_nav_turn_info(info);
+        }
+    }
+
+    void emit_nav_stop(const char* why) {
+        std::printf("[CARLIFE-NAV] Navigation ended (%s) -> clearing cluster display\n", why);
+        if (cbs.on_nav_turn_info) {
+            CarlifeNavTurnInfo off;
+            off.active        = false;
+            off.action        = 0;
+            off.next_turn     = 0;
+            off.total_dist_m  = 0;
+            off.remain_dist_m = 0;
+            cbs.on_nav_turn_info(off);
+        }
+    }
+
+    void handle_data_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
+        if (msg_id == kRxNaviNextTurn) {
+            parse_and_emit_nav_turn(msg_id, body);
+            return;
+        }
+        if (msg_id == kRxNaviStop) {
+            emit_nav_stop("DATA 0x1001f");
+            return;
+        }
+        static uint32_t data_logged = 0;
+        if (data_logged < 20U) {
+            ++data_logged;
+            std::printf("[CARLIFE-DATA] RX 0x%x (%uB) head=%s\n",
+                        msg_id, static_cast<unsigned>(body.size()),
+                        hex_preview(body.data(), body.size(), 16).c_str());
+        }
+    }
+
     void handle_cmd_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
         std::printf("[CARLIFE-CMD] RX 0x%x (%uB) head=%s\n",
                     msg_id, static_cast<unsigned>(body.size()),
@@ -933,10 +1023,43 @@ struct CarlifeHuServer::Impl {
             break;
         }
 
+        case kRxNaviStart:
+            std::printf("[CARLIFE-NAV] Navigation started (0x1001e)\n");
+            break;
+
+        case kRxNaviStop:
+            emit_nav_stop("CMD 0x1001f");
+            break;
+
+        case kRxNaviNextTurn:
+            parse_and_emit_nav_turn(msg_id, body);
+            break;
+
+        case kRxNaviAssistant: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-NAV] 0x10021 assistant guide (%uB)\n", static_cast<unsigned>(plain.size()));
+            break;
+        }
+
         case kRxMdModuleStatus: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
-            std::printf("[CARLIFE-CMD] 0x10026 MD module status (%uB)\n",
-                        static_cast<unsigned>(plain.size()));
+            // Parse {1: moduleId, 2: statusId}; moduleId=4 (NAVI) & statusId=0 -> nav stopped
+            uint32_t mod_id = 0, st_id = 0;
+            size_t pos = 0;
+            while (pos < plain.size()) {
+                uint64_t tag = 0, val = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
+                if ((tag & 7ULL) != 0) break;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, val)) break;
+                uint32_t fn = static_cast<uint32_t>(tag >> 3);
+                if (fn == 1) mod_id = static_cast<uint32_t>(val);
+                else if (fn == 2) st_id = static_cast<uint32_t>(val);
+            }
+            std::printf("[CARLIFE-CMD] 0x10026 MD module=%u status=%u (%uB)\n",
+                        mod_id, st_id, static_cast<unsigned>(plain.size()));
+            if (mod_id == 4U && st_id == 0U) {
+                emit_nav_stop("module NAVI=0");
+            }
             break;
         }
 
@@ -1414,6 +1537,8 @@ struct CarlifeHuServer::Impl {
                 self->handle_media_frame(msg_id, body);
             } else if (ch == CL_CH_TTS || ch == CL_CH_VR) {
                 self->handle_tts_or_vr_downlink(ch, msg_id, body);
+            } else if (ch == CL_CH_DATA) {
+                self->handle_data_frame(msg_id, body);
             }
         }
 

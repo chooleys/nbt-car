@@ -45,6 +45,15 @@ enum CarlifeChIndex {
     CL_CH_COUNT = 7
 };
 
+struct CarlifeNavTurnInfo {
+    bool        active;        // true = navigating, false = guidance ended
+    int32_t     action;        // Baidu CarLife turn icon/action ID
+    int32_t     next_turn;     // Secondary turn code / distance hint
+    std::string road_name;     // Upcoming road name (UTF-8)
+    int32_t     total_dist_m;  // Total remaining route distance (meters)
+    int32_t     remain_dist_m; // Remaining distance to next turn (meters)
+};
+
 struct CarlifeHuCallbacks {
     std::function<void(SessionState, const std::string&)>     on_state_changed;
     std::function<void(uint32_t, uint32_t)>                   on_video_size_changed;
@@ -62,6 +71,9 @@ struct CarlifeHuCallbacks {
 
     // CarLife+ Voice Recognition (VR) HU roof microphone open/close request from phone
     std::function<void(bool open)>                            on_vr_mic_request;
+
+    // CarLife+ Turn-by-Turn Navigation Guidance (0x10020 CarlifeNaviNextTurnInfo / 0x1001e / 0x1001f)
+    std::function<void(const CarlifeNavTurnInfo& info)>       on_nav_turn_info;
 };
 
 /**
