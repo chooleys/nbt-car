@@ -58,6 +58,7 @@ static const unsigned kActKnobMode    = 87;
 static const unsigned kModelKnobMode  = 88;
 static const unsigned kActUseWfd      = 91;
 static const unsigned kModelUseWfd    = 92;
+static const unsigned kModelAbout     = 37;
 static const unsigned kActPfInstall   = 411;
 static const unsigned kActPfCheck     = 412;
 static const unsigned kActPfUninstall = 413;
@@ -66,6 +67,7 @@ static const unsigned kModelStatus    = 430;
 static const unsigned kEventGoHome    = 50;
 static const unsigned kEventShowProj  = 52;
 static const unsigned kStateMenu      = 10;
+static const unsigned kStateAbout     = 12;
 static const unsigned kStateProj      = 13;
 static const unsigned kStateSettings  = 14;
 static const unsigned kHandlerFocus   = 1;
@@ -537,6 +539,54 @@ void refresh_settings_ui(void* self) {
     set_model_str(self, kModelStatus, status);
 }
 
+void read_daemon_version(char* out_ver, size_t cap) {
+    std::snprintf(out_ver, cap, "%s", "1.0.9-id6-universal");
+    FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
+    if (!p) return;
+    char line[160] = "";
+    if (std::fgets(line, sizeof(line), p) != nullptr) {
+        trim_inplace(line);
+        // Expected: "nbt-carlinkd 1.0.9-id6-universal (...)"
+        const char* sp1 = std::strchr(line, ' ');
+        if (sp1 && sp1[1] != '\0') {
+            const char* start = sp1 + 1;
+            const char* sp2 = std::strchr(start, ' ');
+            size_t len = sp2 ? static_cast<size_t>(sp2 - start) : std::strlen(start);
+            if (len > 0 && len + 1 < cap) {
+                std::memcpy(out_ver, start, len);
+                out_ver[len] = '\0';
+            }
+        }
+    }
+    ::pclose(p);
+}
+
+void refresh_about_ui(void* self) {
+    char ver[64] = "";
+    read_daemon_version(ver, sizeof(ver));
+    bool running   = is_daemon_pid_alive();
+    bool streaming = is_overlay_streaming();
+
+    char wfd_pass[64] = "";
+    bool has_wfd = read_bmw_wfd_pass(wfd_pass, sizeof(wfd_pass));
+
+    char about[640];
+    std::snprintf(
+        about, sizeof(about),
+        "NBT-CarLink CarLife+ (BMW NBT EVO ID5/ID6)\n"
+        "Version: v%s (QNX 6.5.0 ARMv7)\n"
+        "HMI Plugin: v1.0.9 (Pure-C Safe ABI)\n"
+        "Status: %s\n"
+        "Wi-Fi: DIRECT-03 (Key: %s)\n"
+        "Features: 1280x480 IVA-HD | Audio/Mic | iDrive/MFL | 6WA HUD\n"
+        "Install: /opt/carlink (Isolated from CarPlay & NBT-AAD)\n"
+        "Repo: github.com/chooleys/nbt-car",
+        ver,
+        streaming ? "STREAMING" : (running ? "RUNNING (Standby)" : "STOPPED"),
+        has_wfd ? wfd_pass : "(see app)");
+    set_model_str(self, kModelAbout, about);
+}
+
 void run_pf_action(void* self, const char* arg, const char* label) {
     char cmd[160];
     std::snprintf(cmd, sizeof(cmd), "/opt/carlink/pf_carlink %s 2>&1", arg);
@@ -677,6 +727,22 @@ bool on_menu_focus(void* self, const void* parcel) {
     return true;
 }
 
+bool on_about_focus(void* self, const void* parcel) {
+    bool focused = true;
+    if (g_api.parcel_read_bool && parcel) {
+        g_api.parcel_read_bool(parcel, &focused);
+    }
+    if (focused) {
+        if (self && g_api.trigger_event && is_overlay_streaming()) {
+            g_api.trigger_event(self, kEventShowProj);
+            return true;
+        }
+        clear_boot_guard();
+        refresh_about_ui(self);
+    }
+    return true;
+}
+
 bool on_settings_focus(void* self, const void* parcel) {
     bool focused = true;
     if (g_api.parcel_read_bool && parcel) {
@@ -802,6 +868,8 @@ bool app_on_init(void* self) {
         g_api.add_handler2(self, kStateProj, kHandlerVisible, &d_pvis);
         BmwActionDelegate d_set = {self, &on_settings_focus};
         g_api.add_handler2(self, kStateSettings, kHandlerFocus, &d_set);
+        BmwActionDelegate d_about = {self, &on_about_focus};
+        g_api.add_handler2(self, kStateAbout, kHandlerFocus, &d_about);
     }
 
     // Keep app_on_init minimal & synchronous-safe:

@@ -111,6 +111,9 @@ public:
     // Steering-wheel Voice Assistant trigger (wakes OPPO Car+ Xiaobu / Breeno Voice Assistant)
     bool trigger_voice_assistant(bool overlay_visible);
 
+    // Console MEDIA(4) / NAV(5) / MAP(6) shortcut launcher (CarLife HardKey + OPPO Car+ left dock tap)
+    bool launch_dock_app(int console_slot, bool overlay_visible);
+
     // Stream 16kHz 16-bit mono PCM from BMW roof microphone over CL_CH_VR (0x58001 MSG_VR_DATA)
     bool send_vr_mic_pcm(const uint8_t* pcm_s16le, size_t byte_len);
 
