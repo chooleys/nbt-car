@@ -36,6 +36,9 @@ static const uint32_t kMsgVideoEncoderInit = 0x18007U;
 static const uint32_t kMsgVideoAck         = 0x18009U;
 static const uint32_t kMsgChannelInfo      = 0x18027U;
 static const uint32_t kMsgModuleControl    = 0x18028U;
+static const uint32_t kMsgDataSubscribe    = 0x18043U; // CarlifeSubscribeMobileCarLifeInfoList (HUD Nav + Media)
+static const uint32_t kMsgDataSubStart     = 0x18045U; // Start pushing subscribed HUD Nav + Media updates
+static const uint32_t kMsgDataSubStop      = 0x18046U;
 static const uint32_t kMsgMdInfoAck        = 0x18048U;
 static const uint32_t kMsgProofResult      = 0x1804aU;
 static const uint32_t kMsgCapability       = 0x18052U;
@@ -46,9 +49,13 @@ static const uint32_t kRxVersion           = 0x10002U;
 static const uint32_t kRxMdInfo            = 0x10004U;
 static const uint32_t kRxVideoInitDone     = 0x10008U;
 static const uint32_t kRxMdModuleStatus    = 0x10026U;
+static const uint32_t kRxNaviNextTurn      = 0x10030U; // 65584: Official MSG_CMD_NAVI_NEXT_TURN_INFO (HUD TBT!)
+static const uint32_t kRxNaviInfo          = 0x1003bU; // 65595: MSG_CMD_NAVI_INFO
+static const uint32_t kRxDataSubDone       = 0x10044U; // 65604: MSG_CMD_CARLIFE_DATA_SUBSCRIBE_DONE
+static const uint32_t kRxNaviAssistant     = 0x10047U; // 65607: MSG_CMD_NAVI_ASSITANTGUIDE_INFO
 static const uint32_t kRxProof             = 0x10049U;
 static const uint32_t kRxEligibility       = 0x1004bU;
-static const uint32_t kRxEncryptReady      = 0x10051U;
+static const uint32_t kRxFeatureConfigReq  = 0x10051U; // 65617: MSG_CMD_MD_FEATURE_CONFIG_REQUEST
 static const uint32_t kRxRsaRequest        = 0x1006aU;
 static const uint32_t kRxEncryptedSeed     = 0x1006cU;
 static const uint32_t kRxMdEncryptReady    = 0x1006eU;
@@ -73,10 +80,9 @@ static const uint32_t kMsgTouchUp          = 0x68003U;
 static const uint32_t kMsgTouchMove        = 0x68004U;
 static const uint32_t kMsgHardKey          = 0x68008U;
 
-static const uint32_t kRxNaviStart         = 0x1001eU;
-static const uint32_t kRxNaviStop          = 0x1001fU;
-static const uint32_t kRxNaviNextTurn      = 0x10020U;
-static const uint32_t kRxNaviAssistant     = 0x10021U;
+static const uint32_t kRxNaviStartLegacy   = 0x1001eU;
+static const uint32_t kRxNaviStopLegacy    = 0x1001fU;
+static const uint32_t kRxNaviTurnLegacy    = 0x10020U;
 static const uint32_t kRxMicRecordEnd      = 0x10023U;
 static const uint32_t kRxMicRecordRecog    = 0x10024U;
 
@@ -622,6 +628,10 @@ struct CarlifeHuServer::Impl {
     int                 media_cipher_votes;
     bool                media_first_logged;
     bool                tts_first_logged;
+    bool                data_subscribed;
+    bool                nav_packet_seen;
+    uint32_t            unclassified_cmd_logged;
+    uint32_t            unclassified_data_logged;
     std::vector<uint8_t> aes_key;
     uint64_t            video_chunks;
     uint32_t            panel_w;
@@ -655,6 +665,10 @@ struct CarlifeHuServer::Impl {
           media_cipher_votes(0),
           media_first_logged(false),
           tts_first_logged(false),
+          data_subscribed(false),
+          nav_packet_seen(false),
+          unclassified_cmd_logged(0),
+          unclassified_data_logged(0),
           video_chunks(0),
           panel_w(c.width > 0 ? c.width : 1280),
           panel_h(c.height > 0 ? c.height : 480),
@@ -903,16 +917,103 @@ struct CarlifeHuServer::Impl {
         return std::string("2.0;") + hex_preview(rnd, sizeof(rnd), sizeof(rnd));
     }
 
+    static std::string pb_debug_dump(const uint8_t* data, size_t len) {
+        if (!data || len == 0) return "{}";
+        std::string out = "{";
+        size_t pos = 0;
+        int fields = 0;
+        while (pos < len && fields < 12) {
+            uint64_t tag = 0;
+            if (!pb_read_varint(data, len, pos, tag)) break;
+            uint32_t fn = static_cast<uint32_t>(tag >> 3);
+            uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
+            if (fn == 0 || fn > 64) break;
+            if (fields > 0) out += ", ";
+            char kbuf[32];
+            std::snprintf(kbuf, sizeof(kbuf), "%u:", fn);
+            out += kbuf;
+            if (wt == 0) {
+                uint64_t v = 0;
+                if (!pb_read_varint(data, len, pos, v)) break;
+                char vbuf[32];
+                std::snprintf(vbuf, sizeof(vbuf), "%lld", static_cast<long long>(static_cast<int64_t>(v)));
+                out += vbuf;
+            } else if (wt == 2) {
+                uint64_t slen = 0;
+                if (!pb_read_varint(data, len, pos, slen) || pos + slen > len) break;
+                bool printable = (slen > 0 && slen <= 64);
+                for (size_t i = 0; printable && i < static_cast<size_t>(slen); ++i) {
+                    uint8_t c = data[pos + i];
+                    if (c < 0x20U && c != '\t') printable = false;
+                }
+                if (printable) {
+                    out.push_back('"');
+                    out.append(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(slen));
+                    out.push_back('"');
+                } else {
+                    char bbuf[48];
+                    std::snprintf(bbuf, sizeof(bbuf), "<%uB:%s>", static_cast<unsigned>(slen),
+                                  hex_preview(data + pos, static_cast<size_t>(slen), 12).c_str());
+                    out += bbuf;
+                }
+                pos += static_cast<size_t>(slen);
+            } else if (wt == 5) {
+                if (pos + 4 > len) break;
+                out += "<f32>";
+                pos += 4;
+            } else if (wt == 1) {
+                if (pos + 8 > len) break;
+                out += "<f64>";
+                pos += 8;
+            } else {
+                break;
+            }
+            ++fields;
+        }
+        out.push_back('}');
+        return out;
+    }
+
+    static std::vector<uint8_t> build_subscribe_list(const std::vector<int>& module_ids) {
+        std::vector<uint8_t> out;
+        pb_u32(out, 1, static_cast<uint32_t>(module_ids.size())); // cnt
+        for (size_t i = 0; i < module_ids.size(); ++i) {
+            std::vector<uint8_t> entry;
+            pb_u32(entry, 1, static_cast<uint32_t>(module_ids[i])); // moduleID
+            pb_u32(entry, 2, 1U);                                   // supportFlag = true
+            pb_u32(entry, 3, 1U);                                   // frequency = 1Hz
+            pb_bytes(out, 2, entry.data(), entry.size());
+        }
+        return out;
+    }
+
+    void send_data_subscribe_handshake(const char* why) {
+        // Baidu CarLife / OPPO Car+ mobile data subscription (0x18043 -> 0x10044 -> 0x18045):
+        //   moduleID=0: Turn-by-Turn Navigation HUD (0x10030 CarlifeNaviNextTurnInfo)
+        //   moduleID=1: Navi Assistant / Speed Camera (0x10047)
+        //   moduleID=2: Media / Navi variant (0x10035/0x10036)
+        std::vector<int> mods;
+        mods.push_back(0);
+        mods.push_back(1);
+        mods.push_back(2);
+        std::vector<uint8_t> payload = build_subscribe_list(mods);
+        send_cmd_reply(kMsgDataSubscribe, payload, "CARLIFE_DATA_SUBSCRIBE(0,1,2)");
+        ::usleep(25000);
+        send_cmd_reply(kMsgDataSubStart, payload, "CARLIFE_DATA_SUBSCRIBE_START(0,1,2)");
+        std::printf("[CARLIFE-SUB] Requested HUD Nav(0) + Assist(1) + Media(2) subscription (%s)\n", why);
+    }
+
     void parse_and_emit_nav_turn(uint32_t msg_id, const std::vector<uint8_t>& body) {
         std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
         CarlifeNavTurnInfo info;
         info.active        = true;
-        info.action        = 1;
+        info.action        = 0;
         info.next_turn     = 0;
         info.total_dist_m  = 0;
         info.remain_dist_m = 0;
 
         size_t pos = 0;
+        size_t icon_bytes = 0;
         bool parsed_any = false;
         while (pos < plain.size()) {
             uint64_t tag = 0;
@@ -934,6 +1035,8 @@ struct CarlifeHuServer::Impl {
                 parsed_any = true;
                 if (fn == 3 && slen > 0 && slen <= 128) {
                     info.road_name.assign(reinterpret_cast<const char*>(plain.data() + pos), static_cast<size_t>(slen));
+                } else if (fn == 6) {
+                    icon_bytes = static_cast<size_t>(slen);
                 }
                 pos += static_cast<size_t>(slen);
             } else if (wt == 5) {
@@ -946,13 +1049,22 @@ struct CarlifeHuServer::Impl {
                 break;
             }
         }
-        // In some CarLife variants, field 2 (nextTurn) carries next-turn distance (m) while field 5 is 0
-        if (info.remain_dist_m <= 0 && info.next_turn > 0) {
-            info.remain_dist_m = info.next_turn;
+        // Official CarlifeNaviNextTurnInfo schema:
+        //   field 1 action: 1=START, 2=UPDATE, 3=END/ARRIVED
+        //   field 2 nextTurn: 1=straight, 2=slight-R, 3=R, 5=U-turn, 7=L, 8=slight-L, 9/10=roundabout, 24=arrive
+        //   field 3 roadName, field 4 totalDistance (m), field 5 remainDistance (m), field 6 turnIconData
+        if (info.action == 3) {
+            info.active = false;
+        } else {
+            if (info.next_turn <= 0) info.next_turn = 1;
+            if (info.remain_dist_m <= 0 && info.total_dist_m > 0) {
+                info.remain_dist_m = info.total_dist_m;
+            }
         }
-        std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm road='%s' (%s)\n",
+        nav_packet_seen = true;
+        std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm road='%s' icon=%uB (%s)\n",
                     msg_id, info.action, info.next_turn, info.remain_dist_m, info.total_dist_m,
-                    info.road_name.c_str(), parsed_any ? "OK" : "empty");
+                    info.road_name.c_str(), static_cast<unsigned>(icon_bytes), parsed_any ? "OK" : "empty");
         if (parsed_any && cbs.on_nav_turn_info) {
             cbs.on_nav_turn_info(info);
         }
@@ -963,7 +1075,7 @@ struct CarlifeHuServer::Impl {
         if (cbs.on_nav_turn_info) {
             CarlifeNavTurnInfo off;
             off.active        = false;
-            off.action        = 0;
+            off.action        = 3;
             off.next_turn     = 0;
             off.total_dist_m  = 0;
             off.remain_dist_m = 0;
@@ -972,27 +1084,29 @@ struct CarlifeHuServer::Impl {
     }
 
     void handle_data_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
-        if (msg_id == kRxNaviNextTurn) {
+        if (msg_id == kRxNaviNextTurn || msg_id == kRxNaviTurnLegacy) {
             parse_and_emit_nav_turn(msg_id, body);
             return;
         }
-        if (msg_id == kRxNaviStop) {
+        if (msg_id == kRxNaviStopLegacy) {
             emit_nav_stop("DATA 0x1001f");
             return;
         }
-        static uint32_t data_logged = 0;
-        if (data_logged < 20U) {
-            ++data_logged;
-            std::printf("[CARLIFE-DATA] RX 0x%x (%uB) head=%s\n",
-                        msg_id, static_cast<unsigned>(body.size()),
-                        hex_preview(body.data(), body.size(), 16).c_str());
+        if (unclassified_data_logged < 30U) {
+            ++unclassified_data_logged;
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-DATA] RX 0x%x (%uB->%uB) pb=%s\n",
+                        msg_id, static_cast<unsigned>(body.size()), static_cast<unsigned>(plain.size()),
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
         }
     }
 
     void handle_cmd_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
-        std::printf("[CARLIFE-CMD] RX 0x%x (%uB) head=%s\n",
-                    msg_id, static_cast<unsigned>(body.size()),
-                    hex_preview(body.data(), body.size(), 16).c_str());
+        if (msg_id != 0x10036U) { // Suppress high-rate 1Hz music progress ticks
+            std::printf("[CARLIFE-CMD] RX 0x%x (%uB) head=%s\n",
+                        msg_id, static_cast<unsigned>(body.size()),
+                        hex_preview(body.data(), body.size(), 16).c_str());
+        }
 
         switch (msg_id) {
         case kRxVersion:
@@ -1002,9 +1116,65 @@ struct CarlifeHuServer::Impl {
         case 0x10031U:
         case 0x10035U:
         case 0x10036U:
-        case kRxEncryptReady:
-            // Informational notifications; no reply needed
+            // Informational / media progress notifications; no reply needed
             break;
+
+        case kRxFeatureConfigReq: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-CMD] 0x10051 MD_FEATURE_CONFIG plain(%uB)=%s\n",
+                        static_cast<unsigned>(plain.size()),
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
+            break;
+        }
+
+        case kRxDataSubDone: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::vector<int> supported;
+            std::string desc;
+            size_t pos = 0;
+            while (pos < plain.size()) {
+                uint64_t tag = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
+                uint32_t fn = static_cast<uint32_t>(tag >> 3);
+                uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
+                if (wt == 0) {
+                    uint64_t v = 0;
+                    if (!pb_read_varint(plain.data(), plain.size(), pos, v)) break;
+                } else if (wt == 2) {
+                    uint64_t slen = 0;
+                    if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
+                    if (fn == 2) {
+                        size_t j = pos, end = pos + static_cast<size_t>(slen);
+                        int mid = -1, sup = 0, freq = 0;
+                        while (j < end) {
+                            uint64_t t2 = 0, v2 = 0;
+                            if (!pb_read_varint(plain.data(), end, j, t2)) break;
+                            if ((t2 & 7ULL) != 0) break;
+                            if (!pb_read_varint(plain.data(), end, j, v2)) break;
+                            uint32_t f2 = static_cast<uint32_t>(t2 >> 3);
+                            if (f2 == 1) mid = static_cast<int>(v2);
+                            else if (f2 == 2) sup = static_cast<int>(v2);
+                            else if (f2 == 3) freq = static_cast<int>(v2);
+                        }
+                        if (mid >= 0) {
+                            char item[32];
+                            std::snprintf(item, sizeof(item), "%smod%d=%d(f%d)", desc.empty() ? "" : " ", mid, sup, freq);
+                            desc += item;
+                            if (sup != 0) supported.push_back(mid);
+                        }
+                    }
+                    pos += static_cast<size_t>(slen);
+                } else {
+                    break;
+                }
+            }
+            std::printf("[CARLIFE-SUB] 0x10044 DATA_SUBSCRIBE_DONE: [%s]\n", desc.c_str());
+            if (!supported.empty()) {
+                std::vector<uint8_t> start_pl = build_subscribe_list(supported);
+                send_cmd_reply(kMsgDataSubStart, start_pl, "CARLIFE_DATA_SUBSCRIBE_START(confirmed)");
+            }
+            break;
+        }
 
         case kRxMicRecordRecog:
             std::printf("[CARLIFE-CMD] Phone requested HU Voice Recognition microphone OPEN (0x10024)\n");
@@ -1023,42 +1193,99 @@ struct CarlifeHuServer::Impl {
             break;
         }
 
-        case kRxNaviStart:
-            std::printf("[CARLIFE-NAV] Navigation started (0x1001e)\n");
+        case kRxNaviStartLegacy:
+            std::printf("[CARLIFE-NAV] Legacy nav start (0x1001e)\n");
             break;
 
-        case kRxNaviStop:
+        case kRxNaviStopLegacy:
             emit_nav_stop("CMD 0x1001f");
             break;
 
         case kRxNaviNextTurn:
+        case kRxNaviTurnLegacy:
             parse_and_emit_nav_turn(msg_id, body);
             break;
 
+        case kRxNaviInfo: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-NAV] 0x1003b NAVI_INFO (%uB) pb=%s\n",
+                        static_cast<unsigned>(plain.size()),
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
+            break;
+        }
+
         case kRxNaviAssistant: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
-            std::printf("[CARLIFE-NAV] 0x10021 assistant guide (%uB)\n", static_cast<unsigned>(plain.size()));
+            std::printf("[CARLIFE-NAV] 0x10047 NAVI_ASSISTANT (%uB) pb=%s\n",
+                        static_cast<unsigned>(plain.size()),
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
             break;
         }
 
         case kRxMdModuleStatus: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
-            // Parse {1: moduleId, 2: statusId}; moduleId=4 (NAVI) & statusId=0 -> nav stopped
-            uint32_t mod_id = 0, st_id = 0;
+            // Official CarlifeModuleStatusList: {1: cnt, 2: repeated {1: moduleID, 2: statusID}}
+            // Fallback: flat CarlifeModuleStatus {1: moduleID, 2: statusID}
+            // moduleID: 1=PHONE, 2=NAVI (0=IDLE,1=START,2=STOP), 3=MUSIC, 4=VR, 6=MIC
+            std::vector<std::pair<uint32_t, uint32_t>> mods;
+            uint32_t flat_mod = 0, flat_st = 0;
+            bool has_nested = false;
             size_t pos = 0;
             while (pos < plain.size()) {
-                uint64_t tag = 0, val = 0;
+                uint64_t tag = 0;
                 if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
-                if ((tag & 7ULL) != 0) break;
-                if (!pb_read_varint(plain.data(), plain.size(), pos, val)) break;
                 uint32_t fn = static_cast<uint32_t>(tag >> 3);
-                if (fn == 1) mod_id = static_cast<uint32_t>(val);
-                else if (fn == 2) st_id = static_cast<uint32_t>(val);
+                uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
+                if (wt == 0) {
+                    uint64_t val = 0;
+                    if (!pb_read_varint(plain.data(), plain.size(), pos, val)) break;
+                    if (fn == 1) flat_mod = static_cast<uint32_t>(val);
+                    else if (fn == 2) flat_st = static_cast<uint32_t>(val);
+                } else if (wt == 2) {
+                    uint64_t slen = 0;
+                    if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
+                    if (fn == 2) {
+                        has_nested = true;
+                        size_t j = pos, end = pos + static_cast<size_t>(slen);
+                        uint32_t m = 0, s = 0;
+                        bool got_m = false;
+                        while (j < end) {
+                            uint64_t t2 = 0, v2 = 0;
+                            if (!pb_read_varint(plain.data(), end, j, t2)) break;
+                            if ((t2 & 7ULL) != 0) break;
+                            if (!pb_read_varint(plain.data(), end, j, v2)) break;
+                            uint32_t f2 = static_cast<uint32_t>(t2 >> 3);
+                            if (f2 == 1) { m = static_cast<uint32_t>(v2); got_m = true; }
+                            else if (f2 == 2) { s = static_cast<uint32_t>(v2); }
+                        }
+                        if (got_m) mods.push_back(std::make_pair(m, s));
+                    }
+                    pos += static_cast<size_t>(slen);
+                } else {
+                    break;
+                }
             }
-            std::printf("[CARLIFE-CMD] 0x10026 MD module=%u status=%u (%uB)\n",
-                        mod_id, st_id, static_cast<unsigned>(plain.size()));
-            if (mod_id == 4U && st_id == 0U) {
-                emit_nav_stop("module NAVI=0");
+            if (!has_nested && flat_mod > 0) {
+                mods.push_back(std::make_pair(flat_mod, flat_st));
+            }
+            std::string summary;
+            for (size_t i = 0; i < mods.size(); ++i) {
+                char item[32];
+                std::snprintf(item, sizeof(item), "%s%u=%u", summary.empty() ? "" : " ",
+                              mods[i].first, mods[i].second);
+                summary += item;
+            }
+            std::printf("[CARLIFE-CMD] 0x10026 MD modules=[%s] (%uB)\n",
+                        summary.c_str(), static_cast<unsigned>(plain.size()));
+            for (size_t i = 0; i < mods.size(); ++i) {
+                if (mods[i].first == 2U) { // NAVI module
+                    if (mods[i].second == 0U || mods[i].second == 2U) {
+                        emit_nav_stop("module NAVI=IDLE/STOP");
+                    } else if (mods[i].second == 1U && !nav_packet_seen) {
+                        // Navigation just started; re-assert HUD subscription in case phone ignored early subscribe
+                        send_data_subscribe_handshake("NAVI module started");
+                    }
+                }
             }
             break;
         }
@@ -1243,10 +1470,21 @@ struct CarlifeHuServer::Impl {
             std::vector<uint8_t> empty;
             send_cmd_reply(kMsgVideoAck, empty, "VIDEO_ACK");
             std::printf("[CARLIFE] *** Handshake complete! Surface ready & VIDEO_ACK sent ***\n");
+            if (!data_subscribed) {
+                data_subscribed = true;
+                send_data_subscribe_handshake("post-VIDEO_ACK");
+            }
             break;
         }
 
         default:
+            if (unclassified_cmd_logged < 40U) {
+                ++unclassified_cmd_logged;
+                std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+                std::printf("[CARLIFE-CMD] Unclassified 0x%x (%uB->%uB) pb=%s\n",
+                            msg_id, static_cast<unsigned>(body.size()), static_cast<unsigned>(plain.size()),
+                            pb_debug_dump(plain.data(), plain.size()).c_str());
+            }
             break;
         }
     }
@@ -1559,6 +1797,10 @@ struct CarlifeHuServer::Impl {
         media_cipher_votes = 0;
         media_first_logged = false;
         tts_first_logged   = false;
+        data_subscribed    = false;
+        nav_packet_seen    = false;
+        unclassified_cmd_logged  = 0;
+        unclassified_data_logged = 0;
         aes_key.clear();
         pthread_mutex_unlock(&crypto_mu);
         handshake_done     = false;

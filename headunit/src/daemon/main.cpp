@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.9-id6-universal (QNX 6.5.0 armv7 | DockAppKeys+AboutVer+RvcAutoYield+6WAHud)\n");
+            std::printf("nbt-carlinkd 1.0.10-id6-universal (QNX 6.5.0 armv7 | 6WAHud-Sub18043+Nav10030+Paced8200)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -269,6 +269,35 @@ int main(int argc, char** argv) {
             bool ok = carlink::protocol::CarlifeHuServer::self_test_crypto(&report);
             std::printf("CARLIFE_CRYPTO=%s (%s)\n", ok ? "OK" : "FAIL", report.c_str());
             return ok ? 0 : 1;
+        } else if (std::strcmp(argv[i], "--test-6wa") == 0) {
+            carlink::DaemonConfig tcfg;
+            carlink::BmwInputCallbacks tcbs;
+            carlink::BmwInputManager mgr(tcfg, false, tcbs);
+            mgr.start();
+            uint16_t host = 0;
+            for (int w = 0; w < 50; ++w) {
+                if (mgr.is_cluster_hud_ready(&host)) break;
+                ::usleep(100000);
+            }
+            if (host == 0) {
+                std::printf("HUD6WA_TEST=FAIL (no FB 82/00 host found within 5s)\n");
+                mgr.stop();
+                return 1;
+            }
+            std::printf("HUD6WA_TEST=DRAWING (node=0x%04X, showing right-turn 250m for 5s)...\n", host);
+            mgr.update_cluster_nav(true, 3, 250, "CarLife+ 6WA");
+            for (int w = 0; w < 50; ++w) {
+                mgr.on_timer_tick();
+                ::usleep(100000);
+            }
+            mgr.clear_cluster_nav();
+            for (int w = 0; w < 10; ++w) {
+                mgr.on_timer_tick();
+                ::usleep(50000);
+            }
+            mgr.stop();
+            std::printf("HUD6WA_TEST=OK\n");
+            return 0;
         }
     }
 
@@ -292,7 +321,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.9-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.10-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -459,7 +488,7 @@ int main(int argc, char** argv) {
     };
     carlife_cbs.on_nav_turn_info = [&bmw_input_ptr](const carlink::protocol::CarlifeNavTurnInfo& nav) {
         if (bmw_input_ptr) {
-            bmw_input_ptr->update_cluster_nav(nav.active, nav.action, nav.remain_dist_m, nav.road_name);
+            bmw_input_ptr->update_cluster_nav(nav.active, nav.next_turn, nav.remain_dist_m, nav.road_name);
         }
     };
     carlink::protocol::CarlifeHuServer carlife_hu(cfg, carlife_cbs);
@@ -582,8 +611,8 @@ int main(int argc, char** argv) {
         add_fd(rtp_tcp_fd);
 
         struct timeval tv;
-        tv.tv_sec  = 1;
-        tv.tv_usec = 0;
+        tv.tv_sec  = 0;
+        tv.tv_usec = 250000;
 
         int ret = ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
         if (ret < 0) {
