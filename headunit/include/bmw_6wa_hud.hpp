@@ -34,8 +34,8 @@ enum HudFkt : uint16_t {
     kFktSetVisibility    = 0x204U,
     kFktSwitchVisibility = 0x20EU,
     kFktTextareaSetText  = 0x210U,
+    kFktSetLineWidth     = 0x219U,
     kFktSetFillColor     = 0x21BU,
-    kFktSetFillMode      = 0x21CU,
     kFktAddPolygon       = 0x21DU,
     kFktRemoveAllItems   = 0x220U,
     kFktGetSize          = 0xC04U
@@ -265,46 +265,41 @@ inline std::vector<Point> make_band(int x, int y, int r0, int r1, int a0, int a1
     return p;
 }
 
-// Map Baidu CarLife / Amap / OPPO Car+ CarlifeNaviNextTurnInfo `action` code to TurnKind
-inline TurnKind map_carlife_action(int32_t action) {
-    // Standard Baidu CarLife & AutoNavi/OPPO Car+ turn icon IDs:
-    //   1=straight, 2=slight-right / front-right, 3=turn-right, 4=sharp-right,
-    //   5=u-turn-left, 6=sharp-left, 7=turn-left, 8=slight-left / front-left,
-    //   9=u-turn, 10/17/18/21/22=roundabout, 15/16/20/23=destination/arrive
-    switch (action) {
+// Map official Baidu CarLife RouteGuideParams.java `nextTurn` code to BMW 6WA TurnKind:
+//   1=直行, 2=右前, 3=右转, 4=右后, 5=掉头, 6=左后, 7=左转, 8=左前,
+//   9=进入环岛, 10=出环岛, 11=靠左, 12=靠右, 13..22=分叉/辅路, 24=到达目的地, 80=右分支, 81=左分支
+inline TurnKind map_carlife_turn(int32_t next_turn) {
+    switch (next_turn) {
         case 2:
         case 12:
-        case 24:
+        case 15:
+        case 16:
+        case 19:
+        case 21:
+        case 80:
             return kTurnSlightRight;
         case 3:
             return kTurnRight;
         case 4:
-        case 13:
             return kTurnSharpRight;
         case 5:
-        case 19:
             return kTurnUTurnLeft;
-        case 9:
-            return kTurnUTurnRight;
         case 6:
-        case 14:
             return kTurnSharpLeft;
         case 7:
             return kTurnLeft;
         case 8:
         case 11:
-        case 25:
-            return kTurnSlightLeft;
-        case 10:
-        case 17:
+        case 13:
+        case 14:
         case 18:
-        case 21:
-        case 22:
-            return kTurnRoundabout;
-        case 15:
-        case 16:
         case 20:
-        case 23:
+        case 81:
+            return kTurnSlightLeft;
+        case 9:
+        case 10:
+            return kTurnRoundabout;
+        case 24:
             return kTurnArrive;
         default:
             return kTurnStraight;
@@ -407,21 +402,21 @@ inline void format_distance(int32_t meters, std::string* out_num, std::string* o
 }
 
 inline Rect fit_glyph_box(int canvas_w, int canvas_h) {
-    // Default BMW F30/F35 6WA cluster buffer is 176x126 (HUD is 126x77).
-    // Center a crisp square glyph box inside the measured buffer with safe padding.
-    if (canvas_w < 40 || canvas_h < 40 || canvas_w > 400 || canvas_h > 300) {
-        return {55, 18, 155, 118};
+    // Exact BMW F30/F35 factory arrow placement (verified on 6WA 176x126 & HUD 126x77):
+    //   126x77  -> {37, 23, 82, 68}
+    //   176x126 -> {52, 38, 115, 111}
+    if (canvas_w < 40 || canvas_h < 40 || canvas_w > 1023 || canvas_h > 1023) {
+        return {37, 23, 82, 68};
     }
-    int side = (canvas_h * 78) / 100;
-    if (side > (canvas_w * 78) / 100) side = (canvas_w * 78) / 100;
-    if (side < 36) side = 36;
-    int x0 = (canvas_w - side) / 2;
-    int y0 = (canvas_h - side) / 2;
     Rect r;
-    r.x0 = static_cast<int16_t>(x0);
-    r.y0 = static_cast<int16_t>(y0);
-    r.x1 = static_cast<int16_t>(x0 + side);
-    r.y1 = static_cast<int16_t>(y0 + side);
+    r.x0 = static_cast<int16_t>((canvas_w * 37 + 63) / 126);
+    r.x1 = static_cast<int16_t>((canvas_w * 82 + 63) / 126);
+    r.y0 = static_cast<int16_t>((canvas_h * 23 + 38) / 77);
+    r.y1 = static_cast<int16_t>((canvas_h * 68 + 38) / 77);
+    if (r.x1 <= r.x0 + 16) r.x1 = static_cast<int16_t>(r.x0 + 16);
+    if (r.y1 <= r.y0 + 16) r.y1 = static_cast<int16_t>(r.y0 + 16);
+    if (r.x1 >= canvas_w)  r.x1 = static_cast<int16_t>(canvas_w - 1);
+    if (r.y1 >= canvas_h)  r.y1 = static_cast<int16_t>(canvas_h - 1);
     return r;
 }
 

@@ -66,8 +66,9 @@ public:
     void on_timer_tick();
 
     // Update or clear BMW F-series 6WA half-LCD instrument cluster Turn-by-Turn navigation (MOST FB 82/00)
-    void update_cluster_nav(bool active, int32_t action, int32_t remain_dist_m, const std::string& road_name);
+    void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m, const std::string& road_name);
     void clear_cluster_nav();
+    bool is_cluster_hud_ready(uint16_t* out_host_addr = nullptr) const;
 
     // Read-only diagnostic check for Colibry DSI symbols & UDP 30567 availability
     static bool probe_input(std::string* out_report);

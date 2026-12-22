@@ -540,7 +540,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.0.9-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.0.10-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -575,7 +575,7 @@ void refresh_about_ui(void* self) {
         about, sizeof(about),
         "NBT-CarLink CarLife+ (BMW NBT EVO ID5/ID6)\n"
         "Version: v%s (QNX 6.5.0 ARMv7)\n"
-        "HMI Plugin: v1.0.9 (Pure-C Safe ABI)\n"
+        "HMI Plugin: v1.0.10 (Pure-C Safe ABI)\n"
         "Status: %s\n"
         "Wi-Fi: DIRECT-03 (Key: %s)\n"
         "Features: 1280x480 IVA-HD | Audio/Mic | iDrive/MFL | 6WA HUD\n"
