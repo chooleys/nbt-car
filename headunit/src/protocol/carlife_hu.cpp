@@ -1901,11 +1901,67 @@ bool CarlifeHuServer::trigger_voice_assistant(bool overlay_visible) {
         ::usleep(45000);
         bool u_ok = impl_->send_touch_encrypted(kMsgTouchAction, up_pb, &enc);
         ok_tap = d_ok && u_ok;
-        std::printf("[CARLIFE-VR] Woke OPPO Car+ Xiaobu Voice Assistant: HardKey(231)=%s + OrbTap(%d,%d %s)=%s\n",
+        std::printf("[CARLIFE-VR] Woke OPPO Car+ Xiaobu Voice Assistant: HardKey(0x21)=%s + OrbTap(%d,%d %s)=%s\n",
                     ok_key ? "OK" : "FAIL", vx, vy, enc ? "AES" : "plain", ok_tap ? "OK" : "FAIL");
     } else {
         std::printf("[CARLIFE-VR] Woke Voice Assistant in background (CLKEY_VR_START 0x21 -> %s)\n",
                     ok_key ? "OK" : "FAIL");
+    }
+    return ok_key || ok_tap;
+}
+
+bool CarlifeHuServer::launch_dock_app(int console_slot, bool overlay_visible) {
+    if (!impl_->session_active) return false;
+
+    const bool is_media = (console_slot == 4);
+    const bool is_map   = (console_slot == 5 || console_slot == 6);
+    if (!is_media && !is_map) return false;
+
+    // 1) Send Baidu CarLife official HardKey (0x08 MEDIA / 0x0A NAVI)
+    bool ok_key = send_hard_key(is_media ? 0x08 : 0x0A);
+
+    // 2) OPPO Car+ (com.oplus.ocar 17.x) ignores 0x08/0x0A over 0x68008, so also tap the left vertical
+    //    dock icon directly in stream coordinates when visible (verified on 1280x480 OPPO Car+):
+    //      Dock #1 (Map/Nav): (34, 136) -> ~28.3% height
+    //      Dock #2 (Music / NetEase Cloud Music): (34, 195) -> ~40.6% height
+    bool ok_tap = false;
+    if (overlay_visible) {
+        uint32_t sw = impl_->stream_w > 0 ? impl_->stream_w : 1280U;
+        uint32_t sh = impl_->stream_h > 0 ? impl_->stream_h : 480U;
+        int vx = 0;
+        int vy = 0;
+        if (sw >= 1000U) {
+            vx = 34;
+            vy = is_map ? static_cast<int>((sh * 136U) / 480U) : static_cast<int>((sh * 195U) / 480U);
+        } else {
+            // Narrow 800x480 bottom dock fallback
+            vx = is_map ? static_cast<int>((sw * 28U) / 100U) : static_cast<int>((sw * 42U) / 100U);
+            vy = static_cast<int>(sh) - 24;
+        }
+        const char* env_x = std::getenv(is_media ? "CARLINK_MEDIA_TAP_X" : "CARLINK_MAP_TAP_X");
+        const char* env_y = std::getenv(is_media ? "CARLINK_MEDIA_TAP_Y" : "CARLINK_MAP_TAP_Y");
+        if (env_x && *env_x) vx = std::atoi(env_x);
+        if (env_y && *env_y) vy = std::atoi(env_y);
+        if (vx < 8) vx = 8;
+        if (vy < 8) vy = 8;
+
+        std::vector<uint8_t> down_pb, up_pb;
+        pb_u32(down_pb, 1, 0); // ACTION_DOWN
+        pb_u32(down_pb, 2, static_cast<uint64_t>(vx));
+        pb_u32(down_pb, 3, static_cast<uint64_t>(vy));
+        pb_u32(up_pb, 1, 1);   // ACTION_UP
+        pb_u32(up_pb, 2, static_cast<uint64_t>(vx));
+        pb_u32(up_pb, 3, static_cast<uint64_t>(vy));
+
+        bool enc = false;
+        bool d_ok = impl_->send_touch_encrypted(kMsgTouchAction, down_pb, &enc);
+        ::usleep(45000);
+        bool u_ok = impl_->send_touch_encrypted(kMsgTouchAction, up_pb, &enc);
+        ok_tap = d_ok && u_ok;
+        std::printf("[CARLIFE-APP] Launch %s: HardKey(0x%02X)=%s + DockTap(%d,%d %s)=%s\n",
+                    is_media ? "MEDIA" : "MAP/NAV",
+                    is_media ? 0x08 : 0x0A, ok_key ? "OK" : "FAIL",
+                    vx, vy, enc ? "AES" : "plain", ok_tap ? "OK" : "FAIL");
     }
     return ok_key || ok_tap;
 }

@@ -36,6 +36,10 @@ struct BmwInputCallbacks {
 
     // Driver pressed steering-wheel Voice Assistant (PTT) button (MOST FBlock 0x15 fkt 0x512)
     std::function<void(bool is_long_press)> on_voice_button;
+
+    // Reverse gear / PDC safety preemption (MOST FBlock 0x05 fkt 0x228 gear + 0x621 speed)
+    // preempt=true on Reverse gear; preempt=false when Park, speed > 15 km/h, or 10s after leaving R
+    std::function<void(bool preempt)> on_rvc_preempt;
 };
 
 /**

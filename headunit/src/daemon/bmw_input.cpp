@@ -557,6 +557,11 @@ struct BmwInputManager::Impl {
     int               last_vol_min;
     uint64_t          last_vol_ms;
 
+    // Vehicle Reverse-gear / PDC camera safety preemption state (MOST FBlock 0x05 fkt 0x228/0x621)
+    bool              in_reverse_gear;
+    bool              rvc_yielded;
+    uint64_t          rvc_left_rev_ms;
+
     // Virtual cursor coordinates (used when knob_mode == 1 in Settings)
     int               cursor_x;
     int               cursor_y;
@@ -611,6 +616,9 @@ struct BmwInputManager::Impl {
           last_vol_max(-1),
           last_vol_min(-1),
           last_vol_ms(0),
+          in_reverse_gear(false),
+          rvc_yielded(false),
+          rvc_left_rev_ms(0),
           cursor_x(static_cast<int>((c.width > 0 ? c.width : 1280) / 2)),
           cursor_y(static_cast<int>((c.height > 0 ? c.height : 480) / 2)) {
         std::memset(slot_down, 0, sizeof(slot_down));
@@ -961,8 +969,16 @@ struct BmwInputManager::Impl {
     static void on_dsi_detached_tramp(void* /*cli*/) {
         Impl* self = s_active_instance;
         if (!self) return;
-        self->dsi_attached = false;
-        self->most_stage   = 0;
+        self->dsi_attached   = false;
+        self->most_stage     = 0;
+        self->most_client_id = 0xffffffffU;
+        self->most_self_addr = 0;
+        pthread_mutex_lock(&self->hud_mu);
+        self->hud_host_addr      = 0;
+        self->hud_panel_on       = false;
+        self->hud_size_queried   = false;
+        self->hud_last_turn_kind = -1;
+        pthread_mutex_unlock(&self->hud_mu);
         self->reset_decoder_state();
         std::printf("[BMW-MOST] Detached from DSYSMOSTServer\n");
     }
@@ -1061,6 +1077,8 @@ struct BmwInputManager::Impl {
 
         if (fblock == 0x15U) {
             handle_mfl_status(inst, fkt, d, pay_len);
+        } else if (fblock == 0x05U && inst == 0x00U) {
+            handle_vehicle_status(fkt, d, pay_len);
         } else if (fblock == 0x20U) {
             if (fkt == 0x0C08U) {
                 handle_volume_status(d, pay_len);
@@ -1069,6 +1087,50 @@ struct BmwInputManager::Impl {
             }
         } else if (fblock == 0xE5U) {
             handle_idrive_ccs_status(inst, fkt, d, pay_len);
+        }
+    }
+
+    // Observe-only BMW Vehicle Signals (MOST FBlock 0x05 inst 0x00, Op Status 0xC):
+    //   fkt 0x228 gear:  1=N, 2=R (Reverse!), 3=P (Park), >=4=D (Drive)
+    //   fkt 0x621 speed: BE16 in 1/64 km/h (960 = 15 km/h; auto-dismisses PDC after parking)
+    void handle_vehicle_status(uint16_t fkt, const uint8_t* d, size_t n) {
+        if (!d || n == 0) return;
+        const uint64_t now = mono_ms();
+        if (fkt == 0x228U && n >= 1) {
+            const uint8_t gear = d[0];
+            if (gear == 2U) {
+                in_reverse_gear = true;
+                rvc_left_rev_ms = 0;
+                if (!rvc_yielded) {
+                    rvc_yielded = true;
+                    std::printf("[BMW-RVC] Reverse gear (R) detected -> yielding CarLife+ for RVC/PDC\n");
+                    if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(true);
+                }
+            } else if (gear == 3U) {
+                // Park (P): safe to release RVC preemption after short settle
+                in_reverse_gear = false;
+                if (rvc_yielded) {
+                    rvc_yielded     = false;
+                    rvc_left_rev_ms = 0;
+                    std::printf("[BMW-RVC] Park gear (P) detected -> releasing RVC preemption\n");
+                    if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(false);
+                }
+            } else if (gear == 1U || (gear >= 4U && gear <= 14U)) {
+                if (in_reverse_gear) {
+                    in_reverse_gear = false;
+                    rvc_left_rev_ms = now;
+                    std::printf("[BMW-RVC] Left Reverse gear (gear=%u) -> keeping PDC visible until >15km/h or 10s\n", gear);
+                }
+            }
+        } else if (fkt == 0x621U && n >= 2) {
+            uint16_t raw = (static_cast<uint16_t>(d[0]) << 8) | d[1];
+            if (raw != 0xFFFFU && rvc_yielded && !in_reverse_gear && raw >= 960U) {
+                // Forward speed >= 15 km/h -> BMW auto-closes PDC/RVC camera
+                rvc_yielded     = false;
+                rvc_left_rev_ms = 0;
+                std::printf("[BMW-RVC] Speed >= 15 km/h -> restoring CarLife+ fullscreen\n");
+                if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(false);
+            }
         }
     }
 
@@ -1474,16 +1536,14 @@ struct BmwInputManager::Impl {
                 if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_HOME);
                 break;
             case 4: // MEDIA -> Open Music App (e.g. NetEase Cloud Music) inside OPPO Car+
-                std::printf("[BMW-KNOB] Console MEDIA pressed -> CLKEY_MEDIA (8) [keep CarLife+ visible]\n");
+                std::printf("[BMW-KNOB] Console MEDIA pressed -> launch Music App [keep CarLife+ visible]\n");
                 if (cbs.on_console_app_key) cbs.on_console_app_key(4);
-                if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_MEDIA);
                 break;
             case 5: // NAV -> Open Navigation / Map App inside OPPO Car+
             case 6: // MAP -> Open Navigation / Map App inside OPPO Car+
-                std::printf("[BMW-KNOB] Console %s pressed -> CLKEY_NAVI (10) [keep CarLife+ visible]\n",
+                std::printf("[BMW-KNOB] Console %s pressed -> launch Map App [keep CarLife+ visible]\n",
                             slot == 5 ? "NAV" : "MAP");
                 if (cbs.on_console_app_key) cbs.on_console_app_key(slot);
-                if (cbs.on_hard_key) cbs.on_hard_key(CLKEY_NAVI);
                 break;
             default:
                 break;
@@ -1795,6 +1855,13 @@ struct BmwInputManager::Impl {
         pthread_mutex_unlock(&hud_mu);
         if (should_clear) {
             clear_cluster_nav();
+        }
+        // Auto-release RVC preemption 10s after leaving Reverse gear if car stays below 15 km/h
+        if (rvc_yielded && !in_reverse_gear && rvc_left_rev_ms > 0 && (now - rvc_left_rev_ms) >= 10000ULL) {
+            rvc_yielded     = false;
+            rvc_left_rev_ms = 0;
+            std::printf("[BMW-RVC] 10s after leaving Reverse -> restoring CarLife+ fullscreen\n");
+            if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(false);
         }
     }
 

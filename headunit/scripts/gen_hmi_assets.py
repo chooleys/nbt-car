@@ -29,7 +29,7 @@ ZH_CN = """100000=中文 (简体)
 14=打开 CarLife+
 15=开机自动启动
 16=关于
-17=NBT-CarLink v1.0: 宝马 ID6 原生 CarLife+ 无线全屏互联\\n支持上车自动无线连接（兼容 OPPO Car+ / vivo / 小米 / 荣耀 / 百度 CarLife+）\\n独立共存于原车 CarPlay 与 NBT-AAD，自动退让倒车影像并支持旋钮操控
+17=NBT-CarLink v1.0.9: 宝马 ID6 原生 CarLife+ 无线全屏互联\\n支持上车自动无线连接（兼容 OPPO Car+ / vivo / 小米 / 荣耀 / 百度 CarLife+）\\n独立共存于原车 CarPlay 与 NBT-AAD，支持 6WA 半液晶仪表导航、自动退让倒车影像与全功能旋钮方控
 23=设置
 24=随车开机自动启动服务
 25=虚拟光标模式 (无触屏备用)
@@ -49,7 +49,7 @@ EN_US = """100000=English (US)
 14=Open CarLife+
 15=Start automatically
 16=About
-17=NBT-CarLink v1.0: Native Wireless CarLife+ for BMW ID5/ID6\\nAutomatic hands-free connection for OPPO Car+, vivo, Xiaomi, Honor & CarLife+\\nCoexists cleanly with factory CarPlay and NBT-AAD
+17=NBT-CarLink v1.0.9: Native Wireless CarLife+ for BMW ID5/ID6\\nAutomatic hands-free connection for OPPO Car+, vivo, Xiaomi, Honor & CarLife+\\n6WA cluster TBT nav, automatic RVC/PDC yield, coexists cleanly with CarPlay & NBT-AAD
 23=Settings
 24=Start automatically with car
 25=Virtual Cursor Mode

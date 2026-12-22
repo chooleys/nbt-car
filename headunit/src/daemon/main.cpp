@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.8-id6-universal (QNX 6.5.0 armv7 | MediaMapKeys+6WAClusterNavHUD)\n");
+            std::printf("nbt-carlinkd 1.0.9-id6-universal (QNX 6.5.0 armv7 | DockAppKeys+AboutVer+RvcAutoYield+6WAHud)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.8-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.9-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
@@ -493,15 +493,25 @@ int main(int argc, char** argv) {
         hmi_foreground = false;
         set_projection_visible(false);
     };
-    input_cbs.on_console_app_key = [&console_stay_until_ms, &now_mono_ms](int /*slot*/) {
+    input_cbs.on_console_app_key = [&console_stay_until_ms, &now_mono_ms, &carlife_hu, &video_renderer](int slot) {
         // Keep CarLife+ fullscreen for 2.2s after console MEDIA/NAV/MAP press even if HmiMain3D switches underneath
         console_stay_until_ms = now_mono_ms() + 2200ULL;
+        carlife_hu.launch_dock_app(slot, video_renderer.is_visible());
     };
     input_cbs.on_volume_changed = [&volume_osd](int pct) {
         volume_osd.set_volume_percent(pct);
     };
     input_cbs.on_voice_button = [&carlife_hu, &video_renderer](bool /*is_long*/) {
         carlife_hu.trigger_voice_assistant(video_renderer.is_visible());
+    };
+    input_cbs.on_rvc_preempt = [&rvc_preempted, &console_stay_until_ms, &hmi_foreground, &session_state, &carlife_hu, &set_projection_visible](bool preempt) {
+        rvc_preempted = preempt;
+        if (preempt) {
+            console_stay_until_ms = 0;
+            set_projection_visible(false);
+        } else if (hmi_foreground && (carlife_hu.is_streaming() || session_state == carlink::STATE_STREAMING)) {
+            set_projection_visible(true);
+        }
     };
     carlink::BmwInputManager bmw_input(cfg, hu_prof.has_touchscreen, input_cbs);
     bmw_input_ptr = &bmw_input;

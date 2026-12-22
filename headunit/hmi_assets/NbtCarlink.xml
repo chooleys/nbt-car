@@ -38,7 +38,7 @@
       <textIdModel id="32" textId="11"><synonyms/></textIdModel>
       <textIdModel id="33" textId="12"><synonyms/></textIdModel>
       <textIdModel id="36" textId="16"><synonyms/></textIdModel>
-      <raListModel id="37" modelType="Richtext"/>
+      <raDataModel id="37" modelType="Richtext"/>
 
       <raIntModel id="40" modelType="NativeStateID" value="1"/>
       <raIntModel id="41" modelType="NativeStateID" value="20"/>
@@ -97,11 +97,7 @@
           <property id="24" value="3"/>
         </properties>
         <components>
-          <list id="75" model="37">
-            <properties>
-              <property id="2" value="false"/>
-            </properties>
-          </list>
+          <label id="75" model="37"/>
         </components>
       </hmiState>
 
