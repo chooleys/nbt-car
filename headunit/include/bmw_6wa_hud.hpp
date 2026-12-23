@@ -743,12 +743,64 @@ inline Rect fit_glyph_box(int canvas_w, int canvas_h) {
     return r;
 }
 
+// Draw Real-Time BMW Compass Rose (6 polygons total -> fast MOST draw):
+//   - Bright orange outer dial ring + fixed 12-o'clock car-nose index triangle
+//   - Rotating Bright White North pointer (longer sharp tip) + Bright Orange South tail + white center pivot
+// heading_deg: clockwise degrees from True North (0=N, 90=E, 180=S, 270=W; <0 defaults to North-up)
+inline void append_compass(int heading_deg, int cx, int cy, int radius,
+                           std::vector<ColoredPoly>& out) {
+    if (radius < 16) return;
+    const int ring_t = (radius >= 40) ? 4 : 3;
+    const int r0     = radius - ring_t;
+    const int north_deg = (heading_deg >= 0) ? ((360 - (heading_deg % 360)) % 360) : 0;
+    const int south_deg = (north_deg + 180) % 360;
+    const int n_len     = r0 - 2;
+    const int s_len     = (n_len * 72) / 100;
+    const int half_w    = (radius >= 40) ? 10 : ((radius >= 28) ? 8 : 6);
+    const int pivot_r   = (radius >= 40) ? 4 : 3;
+
+    // Orange pass first (ring + fixed top car-nose marker + south tail) -> single SetFillColor(5)
+    out.push_back({kHudFillColorOrange, make_band(cx, cy, r0, radius, -90, 90, 12)});
+    out.push_back({kHudFillColorOrange, make_band(cx, cy, r0, radius, 90, 270, 12)});
+
+    // Fixed 12-o'clock car-nose triangle at outer top of compass dial
+    const int tick_h = (radius >= 40) ? 6 : 5;
+    const int tick_w = (radius >= 40) ? 5 : 4;
+    std::vector<Point> nose;
+    nose.push_back({static_cast<int16_t>(cx), static_cast<int16_t>(cy - radius - tick_h + 2)});
+    nose.push_back({static_cast<int16_t>(cx - tick_w), static_cast<int16_t>(cy - radius + 2)});
+    nose.push_back({static_cast<int16_t>(cx + tick_w), static_cast<int16_t>(cy - radius + 2)});
+    out.push_back({kHudFillColorOrange, nose});
+
+    std::vector<Point> south_needle;
+    south_needle.push_back(along(cx, cy, south_deg, s_len, 0));
+    south_needle.push_back(along(cx, cy, south_deg, 0, -half_w));
+    south_needle.push_back(along(cx, cy, south_deg, 0, half_w));
+    out.push_back({kHudFillColorOrange, south_needle});
+
+    // Bright White pass (sharp North pointer + center pivot dot) -> single SetFillColor(7)
+    std::vector<Point> north_needle;
+    north_needle.push_back(along(cx, cy, north_deg, n_len, 0));
+    north_needle.push_back(along(cx, cy, north_deg, 0, -half_w));
+    north_needle.push_back(along(cx, cy, north_deg, 0, half_w));
+    out.push_back({kHudFillColorWhite, north_needle});
+    out.push_back({kHudFillColorWhite, make_disc(cx, cy, pivot_r, 8)});
+}
+
+inline const char* compass_dir_label(int heading_deg, bool allow_unicode) {
+    if (heading_deg < 0) return "";
+    int idx = (((heading_deg % 360) + 22) / 45) % 8;
+    static const char* const kZh[8] = {"北", "东北", "东", "东南", "南", "西南", "西", "西北"};
+    static const char* const kEn[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    return allow_unicode ? kZh[idx] : kEn[idx];
+}
+
 // Compose complete 2-mode 6WA scene (NO approach bar, NO fuel bar):
 //   Mode 1 (nav_active): Top-center main turn arrow + optional top-left speed-limit sign + large bottom 6-lane arrows
-//   Mode 2 (cruise):     Always shows forward guidance arrow (+ side-by-side speed-limit sign when active)
+//   Mode 2 (cruise):     Real-time BMW compass rose (+ side-by-side speed-limit sign when active)
 inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_turn,
                                                 bool assist_active, int32_t camera_speed,
-                                                int canvas_w, int canvas_h) {
+                                                int compass_deg, int canvas_w, int canvas_h) {
     std::vector<ColoredPoly> out;
     if (canvas_w < 40 || canvas_h < 40) { canvas_w = 126; canvas_h = 77; }
 
@@ -787,36 +839,18 @@ inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_tu
             append_lane_strip(lanes, canvas_w, canvas_h, lane_y, lane_h, out);
         }
     } else {
-        // Mode 2 (Cruise): ALWAYS show forward guidance arrow; if speed-limit is active, show sign + arrow side-by-side
+        // Mode 2 (Cruise): Real-Time Compass Rose (+ side-by-side speed-limit sign when active)
         if (assist_active && camera_speed > 0) {
             if (big_canvas) {
-                append_speed_limit_sign(camera_speed, 40, canvas_h / 2, 34, out);
-                Rect cruise_box = {94, 14, static_cast<int16_t>(canvas_w - 16), static_cast<int16_t>(canvas_h - 14)};
-                const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-                for (size_t i = 0; i < polys.size(); ++i) {
-                    out.push_back({kHudFillColorFactory, polys[i]});
-                }
+                append_speed_limit_sign(camera_speed, 40, canvas_h / 2 + 2, 34, out);
+                append_compass(compass_deg, canvas_w - 44, canvas_h / 2 + 2, 34, out);
             } else {
-                append_speed_limit_sign(camera_speed, 28, canvas_h / 2, 22, out);
-                Rect cruise_box = {66, 8, static_cast<int16_t>(canvas_w - 10), static_cast<int16_t>(canvas_h - 8)};
-                const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-                for (size_t i = 0; i < polys.size(); ++i) {
-                    out.push_back({kHudFillColorFactory, polys[i]});
-                }
+                append_speed_limit_sign(camera_speed, 28, canvas_h / 2 + 1, 22, out);
+                append_compass(compass_deg, canvas_w - 30, canvas_h / 2 + 1, 22, out);
             }
         } else {
-            const int aw = big_canvas ? 64 : 44;
-            const int top_m = big_canvas ? 10 : 8;
-            Rect cruise_box = {
-                static_cast<int16_t>(cx - aw / 2),
-                static_cast<int16_t>(top_m),
-                static_cast<int16_t>(cx + aw / 2),
-                static_cast<int16_t>(canvas_h - top_m)
-            };
-            const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-            for (size_t i = 0; i < polys.size(); ++i) {
-                out.push_back({kHudFillColorFactory, polys[i]});
-            }
+            const int rad = big_canvas ? 48 : 30;
+            append_compass(compass_deg, cx, canvas_h / 2 + 3, rad, out);
         }
     }
     return out;

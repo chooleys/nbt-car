@@ -533,6 +533,9 @@ struct BmwInputManager::Impl {
     int               hud_fuel_pct;          // -1=unknown, 0..100 from BMW CDS sensors.fuel
     int               hud_fuel_range_km;     // -1=unknown, km from BMW CDS sensors.fuel
     int               hud_car_speed_kmh;     // Latest MOST 05/00 fkt 0x621 speed (km/h)
+    int               hud_compass_deg;       // -1=unknown, 0..359 clockwise from True North (CD/01 0x203 or 52/00 0x440)
+    int               hud_compass_bucket;    // Quantized 15-deg compass bucket (0..23, -1=unset)
+    uint64_t          hud_compass_redraw_ms; // Rate-limit compass-only MOST redraws (>= 500ms)
     struct RecentHudCall {
         uint16_t fkt;
         uint16_t handle;
@@ -646,6 +649,9 @@ struct BmwInputManager::Impl {
           hud_fuel_pct(-1),
           hud_fuel_range_km(-1),
           hud_car_speed_kmh(-1),
+          hud_compass_deg(-1),
+          hud_compass_bucket(-1),
+          hud_compass_redraw_ms(0),
           hud_recent_idx(0),
           hud_acks_logged(0),
           hud_errs_logged(0),
@@ -1190,6 +1196,33 @@ struct BmwInputManager::Impl {
         }
     }
 
+    void update_compass_heading(int deg) {
+        if (deg < 0) return;
+        deg = ((deg % 360) + 360) % 360;
+        const int bucket = ((deg + 7) / 15) % 24;
+        const uint64_t now = mono_ms();
+        bool need_refresh = false;
+        bool first_fix = false;
+        pthread_mutex_lock(&hud_mu);
+        if (hud_compass_deg < 0) first_fix = true;
+        hud_compass_deg = deg;
+        if (hud_enabled && hud_streaming && !hud_nav_active &&
+            (bucket != hud_compass_bucket || first_fix) &&
+            (first_fix || hud_compass_redraw_ms == 0 || (now - hud_compass_redraw_ms) >= 500ULL)) {
+            hud_compass_bucket    = bucket;
+            hud_compass_redraw_ms = now;
+            need_refresh          = true;
+        }
+        pthread_mutex_unlock(&hud_mu);
+        if (first_fix) {
+            std::printf("[BMW-6WA] Real-time compass heading locked: %d deg (%s)\n",
+                        deg, hud6wa::compass_dir_label(deg, false));
+        }
+        if (need_refresh) {
+            refresh_cluster_display();
+        }
+    }
+
     // Observe-only BMW Shark-Fin GPS & Dead-Reckoning Heading (MOST 52/00 fkt 0x440 & CD/01 fkt 0xC00/0x203)
     void handle_most_gps_ext(uint16_t fkt, const uint8_t* d, size_t n) {
         if (!d) return;
@@ -1199,11 +1232,18 @@ struct BmwInputManager::Impl {
             // BMW anticlockwise 360/256 deg -> clockwise 0..359 deg from true north
             unsigned cw = ((256U - static_cast<unsigned>(d[0])) & 0xFFU) * 360U / 256U;
             gps_ext_heading_deg = static_cast<int>(cw % 360U);
+            update_compass_heading(gps_ext_heading_deg);
         }
     }
 
     void handle_most_gps_raw(const uint8_t* d, size_t n) {
-        if (!d || n < 8 || !car_sensor_feed_enabled || !cbs.on_car_gps) return;
+        if (!d || n < 8) return;
+        // Always feed fallback heading to 6WA compass even if CarLife+ GPS upload is disabled in Settings
+        if (n >= 14 && gps_ext_heading_deg < 0 && d[8] > 0 && d[13] != 0xFFU) {
+            unsigned cw_hdg = ((256U - static_cast<unsigned>(d[13])) & 0xFFU) * 360U / 256U;
+            update_compass_heading(static_cast<int>(cw_hdg % 360U));
+        }
+        if (!car_sensor_feed_enabled || !cbs.on_car_gps) return;
         uint32_t lon_raw = (static_cast<uint32_t>(d[0]) << 24) | (static_cast<uint32_t>(d[1]) << 16) |
                            (static_cast<uint32_t>(d[2]) << 8)  | static_cast<uint32_t>(d[3]);
         uint32_t lat_raw = (static_cast<uint32_t>(d[4]) << 24) | (static_cast<uint32_t>(d[5]) << 16) |
@@ -2147,12 +2187,13 @@ struct BmwInputManager::Impl {
                 line2 = fuel_tag;
             }
         } else {
-            // Mode 2 (Cruise): guidance arrow + Fuel% + Range km + Speed-Limit & Distance (NO "巡航" text!)
+            // Mode 2 (Cruise): Real-Time Compass + Fuel% + Range km + Speed-Limit & Distance (NO "巡航" text!)
             auto append_part = [](std::string& dst, const char* part) {
                 if (!part || !part[0]) return;
                 if (!dst.empty()) dst += " ";
                 dst += part;
             };
+            const char* dir_tag = hud6wa::compass_dir_label(hud_compass_deg, hud_allow_unicode);
             if (assist_on && hud_assist_dist_m > 0) {
                 // Big number = camera remaining distance; line2 = speed limit + fuel% + range km
                 hud6wa::format_distance(hud_assist_dist_m, &dist_num, &dist_unit);
@@ -2168,7 +2209,7 @@ struct BmwInputManager::Impl {
                 append_part(line2, fuel_tag);
                 append_part(line2, range_tag);
             } else if (hud_fuel_pct >= 0) {
-                // Big number = Fuel %; line2 = [限速] + 续航<XXX>km
+                // Big number = Fuel %; line2 = [限速 / 方位] + 续航<XXX>km
                 char fb[16];
                 std::snprintf(fb, sizeof(fb), "%d", hud_fuel_pct);
                 dist_num  = fb;
@@ -2178,6 +2219,8 @@ struct BmwInputManager::Impl {
                     std::snprintf(lb, sizeof(lb), hud_allow_unicode ? "限%d" : "L%d",
                                   static_cast<int>(hud_assist_speed));
                     append_part(line2, lb);
+                } else if (dir_tag[0]) {
+                    append_part(line2, dir_tag);
                 }
                 if (range_tag[0]) {
                     append_part(line2, range_tag);
@@ -2195,20 +2238,24 @@ struct BmwInputManager::Impl {
                 std::snprintf(sb, sizeof(sb), "%d", hud_car_speed_kmh);
                 dist_num  = sb;
                 dist_unit = "km/h";
-                line2     = range_tag;
+                append_part(line2, dir_tag);
+                append_part(line2, range_tag);
             } else {
                 dist_num  = "";
                 dist_unit = "";
-                line2     = range_tag;
+                append_part(line2, dir_tag);
+                append_part(line2, range_tag);
             }
         }
 
         // Compute compact scene signature so polygons redraw ONLY when vector artwork actually changes
+        const int compass_q = (mode == 2 && hud_compass_deg >= 0) ? (((hud_compass_deg + 7) / 15) % 24) : 99;
         uint64_t scene_sig = 1469598103934665603ULL;
         auto mix = [&scene_sig](uint64_t v) { scene_sig = (scene_sig ^ v) * 1099511628211ULL; };
         mix(static_cast<uint64_t>(mode));
         mix(static_cast<uint64_t>(mode == 1 ? hud_nav_turn : 0));
         mix(static_cast<uint64_t>(assist_on ? hud_assist_speed : 0));
+        mix(static_cast<uint64_t>(compass_q));
         mix(static_cast<uint64_t>(hud_canvas_w));
         mix(static_cast<uint64_t>(hud_canvas_h));
 
@@ -2226,9 +2273,10 @@ struct BmwInputManager::Impl {
         if (scene_changed) {
             const uint16_t shown  = hud_visible_buf;
             const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
+            const int draw_compass = (compass_q < 24) ? (compass_q * 15) : -1;
             const auto polys = hud6wa::build_6wa_scene(
                 nav_on, hud_nav_turn, assist_on, hud_assist_speed,
-                hud_canvas_w, hud_canvas_h);
+                draw_compass, hud_canvas_w, hud_canvas_h);
 
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), false);
             int cur_color = -1;
