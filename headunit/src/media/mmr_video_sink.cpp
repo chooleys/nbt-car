@@ -402,6 +402,8 @@ struct MmrVideoSink::Impl {
     int   video_out_id;
     int   video_in_id;
     int   mdev_fd;
+    uint32_t ctx_seq;
+    int   mdev_consec_fails;
 
     // QNX Screen parent window ("1283") + window group ("clvideogrp<pid>")
     void*       screen_ctx;
@@ -456,6 +458,8 @@ struct MmrVideoSink::Impl {
           video_out_id(-1),
           video_in_id(-1),
           mdev_fd(-1),
+          ctx_seq(0),
+          mdev_consec_fails(0),
           screen_ctx(nullptr),
           screen_win(nullptr),
           screen_buf(nullptr),
@@ -794,7 +798,8 @@ struct MmrVideoSink::Impl {
         purge_stale_contexts(reclaim_carplay);
 
         char ctx_name[64];
-        std::snprintf(ctx_name, sizeof(ctx_name), "clvideoctx%d", static_cast<int>(::getpid()));
+        std::snprintf(ctx_name, sizeof(ctx_name), "clvideoctx%d_%u",
+                      static_cast<int>(::getpid()), ++ctx_seq);
         ctxt = mmr_context_create(conn, ctx_name, 0, 0x1ff);
         if (!ctxt) {
             if (err_out) *err_out = "mmr_context_create failed";
@@ -1033,17 +1038,47 @@ bool MmrVideoSink::ensure_mmr_connected() {
 #ifdef CARLINK_USE_MMR
     std::string err;
     if (!impl_->open_pipeline(width_, height_, stream_width_, stream_height_, fps_, true, true, &err)) {
-        std::fprintf(stderr, "[MMR-SINK] open_pipeline failed: %s\n", err.c_str());
-        pthread_mutex_unlock(&impl_->mu);
-        return false;
+        std::fprintf(stderr, "[MMR-SINK] open_pipeline failed (%s) -> resetting MMR connection & retrying once...\n",
+                     err.c_str());
+        // Recover from wedged mm-renderer after an abnormal disconnect without requiring a car reboot!
+        impl_->close_pipeline();
+        if (impl_->conn && impl_->mmr_disconnect) {
+            impl_->mmr_disconnect(impl_->conn);
+            impl_->conn = nullptr;
+        }
+#ifdef __QNX_NBT_EVO__
+        // If we spawned our own mm-renderer (marker file present), restart it cleanly if it wedged
+        FILE* mf = std::fopen(kMmrMarkerFile, "r");
+        if (mf) {
+            int mpid = 0;
+            if (std::fscanf(mf, "%d", &mpid) == 1 && mpid > 1) {
+                std::printf("[MMR-SINK] Restarting wedged carlink-owned mm-renderer pid=%d\n", mpid);
+                ::kill(static_cast<pid_t>(mpid), SIGTERM);
+                ::usleep(350000);
+                if (::kill(static_cast<pid_t>(mpid), 0) == 0) {
+                    ::kill(static_cast<pid_t>(mpid), SIGKILL);
+                    ::usleep(150000);
+                }
+            }
+            std::fclose(mf);
+            ::unlink(kMmrMarkerFile);
+        }
+#endif
+        err.clear();
+        if (!impl_->open_pipeline(width_, height_, stream_width_, stream_height_, fps_, true, true, &err)) {
+            std::fprintf(stderr, "[MMR-SINK] open_pipeline retry failed: %s\n", err.c_str());
+            pthread_mutex_unlock(&impl_->mu);
+            return false;
+        }
     }
     if (visible_) {
         impl_->set_screen_window_visible(true);
     }
-    mmr_ready_           = true;
-    surface_verified_    = false;
-    mdev_handshake_done_ = false;
-    wait_for_idr_        = true;
+    impl_->mdev_consec_fails = 0;
+    mmr_ready_               = true;
+    surface_verified_        = false;
+    mdev_handshake_done_     = false;
+    wait_for_idr_            = true;
     pthread_mutex_unlock(&impl_->mu);
     return true;
 #else
@@ -1054,8 +1089,11 @@ bool MmrVideoSink::ensure_mmr_connected() {
 }
 
 void MmrVideoSink::release_session() {
+    // 1) Instantly hide surface 1283 & restore BMW ID6 surface 256 FIRST so car screen NEVER freezes
+    //    even if mmr_stop() takes a moment to flush a truncated H.264 frame after abnormal Wi-Fi drop!
+    write_overlay_shmem(false);
+
     pthread_mutex_lock(&impl_->mu);
-    bool was_vis                 = visible_;
     visible_                     = false;
     surface_verified_            = false;
     frames_skipped_while_hidden_ = false;
@@ -1063,6 +1101,7 @@ void MmrVideoSink::release_session() {
     mdev_handshake_done_         = false;
     wait_for_idr_                = true;
     submitted_frames_            = 0;
+    impl_->mdev_consec_fails     = 0;
     stream_width_                = width_;
     stream_height_               = height_;
     src_crop_x_                  = 0;
@@ -1070,15 +1109,22 @@ void MmrVideoSink::release_session() {
     src_crop_w_                  = width_;
     src_crop_h_                  = height_;
     cached_sps_pps_.clear();
-    impl_->close_pipeline();
     impl_->set_screen_window_visible(false);
     pthread_mutex_unlock(&impl_->mu);
 
-    write_overlay_shmem(false);
-    if (was_vis) {
-        apply_layer_visibility(false);
+    // ALWAYS restore LayerManager render order 0x100 + surface 256 visible (even if visible_ was already false!)
+    apply_layer_visibility(false);
+
+    // 2) Now safely tear down IVA-HD mdevpush context and reset mmr_conn so next session starts 100% fresh!
+    pthread_mutex_lock(&impl_->mu);
+    impl_->close_pipeline();
+    if (impl_->conn && impl_->mmr_disconnect) {
+        impl_->mmr_disconnect(impl_->conn);
+        impl_->conn = nullptr;
     }
-    std::printf("[MMR-SINK] Decoder session released (surface 1283 hidden)\n");
+    pthread_mutex_unlock(&impl_->mu);
+
+    std::printf("[MMR-SINK] Decoder session released & BMW ID6 restored (surface 1283 hidden)\n");
 }
 
 void MmrVideoSink::shutdown() {
@@ -1520,11 +1566,22 @@ bool MmrVideoSink::submit_h264_frame(const AccessUnit& au) {
         }
         ok = send_mdev_frame(impl_->mdev_fd, prepend_cfg, prepend_len, au.data.data(), au.data.size());
         if (ok) {
+            impl_->mdev_consec_fails = 0;
             submitted_frames_++;
             // Run geometry inspection + alignment on early frames so IVA-HD 32x24 crop is applied immediately!
             if (submitted_frames_ == 1 || submitted_frames_ == 5 ||
                 submitted_frames_ == 15 || submitted_frames_ == 45) {
                 verify_now = true;
+            }
+        } else {
+            impl_->mdev_consec_fails++;
+            if (impl_->mdev_consec_fails >= 5) {
+                std::fprintf(stderr, "[MMR-SINK] 5 consecutive mdev frame failures -> resetting IVA-HD pipeline for auto-recovery\n");
+                impl_->close_pipeline();
+                mmr_ready_               = false;
+                mdev_handshake_done_     = false;
+                wait_for_idr_            = true;
+                impl_->mdev_consec_fails = 0;
             }
         }
     }
