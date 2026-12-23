@@ -532,7 +532,10 @@ struct BmwInputManager::Impl {
     uint64_t          hud_assist_ms;
     int               hud_fuel_pct;          // -1=unknown, 0..100 from BMW CDS sensors.fuel
     int               hud_fuel_range_km;     // -1=unknown, km from BMW CDS sensors.fuel
+    int               hud_battery_pct;       // -1=unknown, 0..100 from BMW CDS sensors.battery
+    int               hud_altitude_m;        // -99999=unknown, meters from MOST CD/01 0x203 or 52/00 0x440
     int               hud_car_speed_kmh;     // Latest MOST 05/00 fkt 0x621 speed (km/h)
+    uint64_t          hud_speed_redraw_ms;   // Rate-limit cruise speedometer MOST redraws (>= 300ms)
     struct RecentHudCall {
         uint16_t fkt;
         uint16_t handle;
@@ -645,7 +648,10 @@ struct BmwInputManager::Impl {
           hud_assist_ms(0),
           hud_fuel_pct(-1),
           hud_fuel_range_km(-1),
+          hud_battery_pct(-1),
+          hud_altitude_m(-99999),
           hud_car_speed_kmh(-1),
+          hud_speed_redraw_ms(0),
           hud_recent_idx(0),
           hud_acks_logged(0),
           hud_errs_logged(0),
@@ -1190,20 +1196,57 @@ struct BmwInputManager::Impl {
         }
     }
 
-    // Observe-only BMW Shark-Fin GPS & Dead-Reckoning Heading (MOST 52/00 fkt 0x440 & CD/01 fkt 0xC00/0x203)
+    void update_cluster_altitude(int32_t alt_m) {
+        if (alt_m < -500 || alt_m > 9000) return;
+        // Quantize to 5m steps so altitude stays crisp without jittering every second
+        const int q = (alt_m >= 0) ? (((alt_m + 2) / 5) * 5) : (-(((-alt_m + 2) / 5) * 5));
+        bool need_refresh = false;
+        pthread_mutex_lock(&hud_mu);
+        if (hud_altitude_m != q) {
+            hud_altitude_m = q;
+            if (hud_enabled && hud_streaming && !hud_nav_active) {
+                need_refresh = true;
+            }
+        }
+        pthread_mutex_unlock(&hud_mu);
+        if (need_refresh) {
+            refresh_cluster_display();
+        }
+    }
+
+    // Observe-only BMW Shark-Fin GPS & Dead-Reckoning Heading/Altitude (MOST 52/00 fkt 0x440 & CD/01 fkt 0xC00/0x203)
     void handle_most_gps_ext(uint16_t fkt, const uint8_t* d, size_t n) {
         if (!d) return;
         if (fkt == 0xC00U && n >= 7) {
             gps_sats_used = d[6];
-        } else if (fkt == 0x203U && n >= 1 && d[0] != 0xFFU) {
-            // BMW anticlockwise 360/256 deg -> clockwise 0..359 deg from true north
-            unsigned cw = ((256U - static_cast<unsigned>(d[0])) & 0xFFU) * 360U / 256U;
-            gps_ext_heading_deg = static_cast<int>(cw % 360U);
+        } else if (fkt == 0x203U && n >= 1) {
+            if (d[0] != 0xFFU) {
+                // BMW anticlockwise 360/256 deg -> clockwise 0..359 deg from true north
+                unsigned cw = ((256U - static_cast<unsigned>(d[0])) & 0xFFU) * 360U / 256U;
+                gps_ext_heading_deg = static_cast<int>(cw % 360U);
+            }
+            if (n >= 3) {
+                uint16_t raw_alt = (static_cast<uint16_t>(d[1]) << 8) | d[2];
+                if (raw_alt != 0xFFFFU && raw_alt != 0x0000U) {
+                    update_cluster_altitude(static_cast<int32_t>(raw_alt) - 32768);
+                }
+            }
         }
     }
 
     void handle_most_gps_raw(const uint8_t* d, size_t n) {
-        if (!d || n < 8 || !car_sensor_feed_enabled || !cbs.on_car_gps) return;
+        if (!d || n < 8) return;
+        if (n >= 16) {
+            int16_t h10 = static_cast<int16_t>((static_cast<uint16_t>(d[14]) << 8) | d[15]);
+            if (h10 != -1 && h10 != 0x7FFF && static_cast<uint16_t>(h10) != 0xFFFFU) {
+                // Fallback 10m-resolution altitude if CD/01 0x203 hasn't supplied 1m altitude yet
+                pthread_mutex_lock(&hud_mu);
+                bool need_alt = (hud_altitude_m < -500);
+                pthread_mutex_unlock(&hud_mu);
+                if (need_alt) update_cluster_altitude(static_cast<int32_t>(h10) * 10);
+            }
+        }
+        if (!car_sensor_feed_enabled || !cbs.on_car_gps) return;
         uint32_t lon_raw = (static_cast<uint32_t>(d[0]) << 24) | (static_cast<uint32_t>(d[1]) << 16) |
                            (static_cast<uint32_t>(d[2]) << 8)  | static_cast<uint32_t>(d[3]);
         uint32_t lat_raw = (static_cast<uint32_t>(d[4]) << 24) | (static_cast<uint32_t>(d[5]) << 16) |
@@ -1295,21 +1338,28 @@ struct BmwInputManager::Impl {
             uint16_t raw = (static_cast<uint16_t>(d[0]) << 8) | d[1];
             if (raw != 0xFFFFU) {
                 int32_t kmh = static_cast<int32_t>((static_cast<uint32_t>(raw) + 32U) / 64U);
-                // Update cached car speed for cruise mode fallback & CarLife+ telemetry (max ~2 Hz)
+                // Update live 6WA digital speedometer (max ~3 Hz) & CarLife+ speed feed (max ~2 Hz)
+                bool cruise_speed_refresh = false;
+                pthread_mutex_lock(&hud_mu);
+                if (hud_car_speed_kmh != kmh) {
+                    hud_car_speed_kmh = kmh;
+                    if (hud_enabled && hud_streaming && !hud_nav_active &&
+                        (hud_speed_redraw_ms == 0 || (now - hud_speed_redraw_ms) >= 300ULL)) {
+                        hud_speed_redraw_ms  = now;
+                        cruise_speed_refresh = true;
+                    }
+                }
+                pthread_mutex_unlock(&hud_mu);
+
                 if ((now - last_speed_emit_ms) >= 450ULL) {
                     last_speed_emit_ms = now;
-                    pthread_mutex_lock(&hud_mu);
-                    bool cruise_speed_refresh = (hud_car_speed_kmh != kmh && hud_enabled && hud_streaming &&
-                                                 !hud_nav_active && !hud_assist_active && hud_fuel_pct < 0);
-                    hud_car_speed_kmh = kmh;
-                    pthread_mutex_unlock(&hud_mu);
                     if (car_sensor_feed_enabled && cbs.on_car_speed && (kmh != last_speed_emitted_kmh || kmh > 0)) {
                         last_speed_emitted_kmh = kmh;
                         cbs.on_car_speed(kmh, static_cast<uint64_t>(std::time(nullptr)) * 1000ULL);
                     }
-                    if (cruise_speed_refresh) {
-                        refresh_cluster_display();
-                    }
+                }
+                if (cruise_speed_refresh) {
+                    refresh_cluster_display();
                 }
                 if (rvc_yielded && !in_reverse_gear && raw >= 960U) {
                     // Forward speed >= 15 km/h -> BMW auto-closes PDC/RVC camera
@@ -2114,6 +2164,8 @@ struct BmwInputManager::Impl {
         std::string dist_num, dist_unit, line2;
         char fuel_tag[28] = "";
         char range_tag[28] = "";
+        char batt_tag[24] = "";
+        char alt_tag[24] = "";
         if (hud_fuel_pct >= 0) {
             if (hud_allow_unicode) std::snprintf(fuel_tag, sizeof(fuel_tag), "油%d%%", hud_fuel_pct);
             else                   std::snprintf(fuel_tag, sizeof(fuel_tag), "F%d%%", hud_fuel_pct);
@@ -2121,6 +2173,14 @@ struct BmwInputManager::Impl {
         if (hud_fuel_range_km > 0) {
             if (hud_allow_unicode) std::snprintf(range_tag, sizeof(range_tag), "续航%dkm", hud_fuel_range_km);
             else                   std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
+        }
+        if (hud_battery_pct >= 0 && hud_battery_pct <= 100) {
+            if (hud_allow_unicode) std::snprintf(batt_tag, sizeof(batt_tag), "电%d%%", hud_battery_pct);
+            else                   std::snprintf(batt_tag, sizeof(batt_tag), "B%d%%", hud_battery_pct);
+        }
+        if (hud_altitude_m >= -500 && hud_altitude_m <= 9000) {
+            if (hud_allow_unicode) std::snprintf(alt_tag, sizeof(alt_tag), "海拔%dm", hud_altitude_m);
+            else                   std::snprintf(alt_tag, sizeof(alt_tag), "%dm", hud_altitude_m);
         }
 
         if (mode == 1) {
@@ -2147,7 +2207,9 @@ struct BmwInputManager::Impl {
                 line2 = fuel_tag;
             }
         } else {
-            // Mode 2 (Cruise): Guidance arrow + Fuel% + Range km + Speed-Limit & Distance (NO compass, NO "巡航")
+            // Mode 2 (Cruise): Canvas = Big Digital Speed (+ Speed-Limit Sign, orange if overspeed)
+            //   h3/h4 = Fuel % (or camera remaining distance when camera active)
+            //   h2    = 续航<XXX>km + 电<XX>% + 海拔<XXX>m (auto-omits unavailable items, NO "巡航" text)
             auto append_part = [](std::string& dst, const char* part) {
                 if (!part || !part[0]) return;
                 if (!dst.empty()) dst += " ";
@@ -2155,58 +2217,51 @@ struct BmwInputManager::Impl {
             };
             if (assist_on && hud_assist_dist_m > 0) {
                 hud6wa::format_distance(hud_assist_dist_m, &dist_num, &dist_unit);
-                if (hud_assist_speed > 0) {
-                    char lb[24];
-                    std::snprintf(lb, sizeof(lb), hud_allow_unicode ? "限%d" : "L%d",
-                                  static_cast<int>(hud_assist_speed));
-                    append_part(line2, lb);
-                } else {
+                if (hud_assist_speed <= 0) {
                     std::string al = assist_type_label(hud_assist_type, 0, hud_allow_unicode);
                     append_part(line2, al.c_str());
                 }
                 append_part(line2, fuel_tag);
                 append_part(line2, range_tag);
+                append_part(line2, batt_tag);
+                if (line2.empty()) {
+                    std::string al = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
+                    append_part(line2, al.c_str());
+                }
             } else if (hud_fuel_pct >= 0) {
                 char fb[16];
                 std::snprintf(fb, sizeof(fb), "%d", hud_fuel_pct);
                 dist_num  = fb;
                 dist_unit = "%";
-                if (assist_on && hud_assist_speed > 0) {
-                    char lb[24];
-                    std::snprintf(lb, sizeof(lb), hud_allow_unicode ? "限%d" : "L%d",
-                                  static_cast<int>(hud_assist_speed));
-                    append_part(line2, lb);
-                }
-                if (range_tag[0]) {
-                    append_part(line2, range_tag);
-                } else if (line2.empty()) {
+                append_part(line2, range_tag);
+                append_part(line2, batt_tag);
+                append_part(line2, alt_tag);
+                if (line2.empty()) {
                     line2 = hud_allow_unicode ? "油箱余量" : "FUEL";
                 }
-            } else if (assist_on && hud_assist_speed > 0) {
-                char sb[16];
-                std::snprintf(sb, sizeof(sb), "%d", static_cast<int>(hud_assist_speed));
-                dist_num  = sb;
-                dist_unit = "km/h";
-                line2     = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
-            } else if (hud_car_speed_kmh >= 0) {
-                char sb[16];
-                std::snprintf(sb, sizeof(sb), "%d", hud_car_speed_kmh);
-                dist_num  = sb;
-                dist_unit = "km/h";
-                line2     = range_tag;
+            } else if (hud_altitude_m >= -500 && hud_altitude_m <= 9000) {
+                char ab[16];
+                std::snprintf(ab, sizeof(ab), "%d", hud_altitude_m);
+                dist_num  = ab;
+                dist_unit = "m";
+                append_part(line2, range_tag);
+                append_part(line2, batt_tag);
             } else {
                 dist_num  = "";
                 dist_unit = "";
-                line2     = range_tag;
+                append_part(line2, range_tag);
+                append_part(line2, batt_tag);
             }
         }
 
         // Compute compact scene signature so polygons redraw ONLY when vector artwork actually changes
+        const int spd_sig = (mode == 2) ? ((hud_car_speed_kmh >= 0) ? hud_car_speed_kmh : 0) : 0;
         uint64_t scene_sig = 1469598103934665603ULL;
         auto mix = [&scene_sig](uint64_t v) { scene_sig = (scene_sig ^ v) * 1099511628211ULL; };
         mix(static_cast<uint64_t>(mode));
         mix(static_cast<uint64_t>(mode == 1 ? hud_nav_turn : 0));
         mix(static_cast<uint64_t>(assist_on ? hud_assist_speed : 0));
+        mix(static_cast<uint64_t>(spd_sig));
         mix(static_cast<uint64_t>(hud_canvas_w));
         mix(static_cast<uint64_t>(hud_canvas_h));
 
@@ -2226,7 +2281,7 @@ struct BmwInputManager::Impl {
             const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
             const auto polys = hud6wa::build_6wa_scene(
                 nav_on, hud_nav_turn, assist_on, hud_assist_speed,
-                hud_canvas_w, hud_canvas_h);
+                hud_car_speed_kmh, hud_canvas_w, hud_canvas_h);
 
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), false);
             int cur_color = -1;
@@ -2329,6 +2384,18 @@ struct BmwInputManager::Impl {
         pthread_mutex_unlock(&hud_mu);
         if (changed) {
             std::printf("[BMW-6WA] Fuel updated: %d%% (range=%dkm)\n", fuel_pct, range_km);
+            refresh_cluster_display();
+        }
+    }
+
+    void set_cluster_battery(int battery_pct) {
+        if (battery_pct < 0 || battery_pct > 100) return;
+        pthread_mutex_lock(&hud_mu);
+        bool changed = (hud_battery_pct != battery_pct);
+        hud_battery_pct = battery_pct;
+        pthread_mutex_unlock(&hud_mu);
+        if (changed) {
+            std::printf("[BMW-6WA] Battery SOC updated: %d%%\n", battery_pct);
             refresh_cluster_display();
         }
     }
@@ -2520,6 +2587,12 @@ void BmwInputManager::update_cluster_assist(bool active, int32_t assistant_type,
 void BmwInputManager::set_cluster_fuel(int fuel_pct, int range_km) {
     if (impl_) {
         impl_->set_cluster_fuel(fuel_pct, range_km);
+    }
+}
+
+void BmwInputManager::set_cluster_battery(int battery_pct) {
+    if (impl_) {
+        impl_->set_cluster_battery(battery_pct);
     }
 }
 

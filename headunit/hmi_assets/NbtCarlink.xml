@@ -43,6 +43,9 @@
       <textIdModel id="33" textId="12"><synonyms/></textIdModel>
       <textIdModel id="36" textId="16"><synonyms/></textIdModel>
       <raDataModel id="37" modelType="Richtext"/>
+      <raDataModel id="38" modelType="Richtext"/>
+      <raDataModel id="39" modelType="Richtext"/>
+      <raDataModel id="42" modelType="Richtext"/>
 
       <raIntModel id="40" modelType="NativeStateID" value="1"/>
       <raIntModel id="41" modelType="NativeStateID" value="20"/>
@@ -103,13 +106,16 @@
         </components>
       </hmiState>
 
-      <!-- State 12: About / Status info -->
+      <!-- State 12: About / Version & Status info (dedicated single-line labels so ID6 never clips at \n) -->
       <hmiState id="12" parentId="10" text="About" textModel="36">
         <properties>
           <property id="24" value="3"/>
         </properties>
         <components>
           <label id="75" model="37"/>
+          <label id="76" model="38"/>
+          <label id="77" model="39"/>
+          <label id="78" model="42"/>
         </components>
       </hmiState>
 
