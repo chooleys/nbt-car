@@ -102,7 +102,7 @@ mkdir -p "${APK_ASSETS_DIR}"
 cp "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz" "${APK_ASSETS_DIR}/nbt-carlink-qnx-armv7.tgz"
 cat > "${APK_ASSETS_DIR}/bundle-meta.json" <<EOF
 {
-  "version": "1.0.10-id6-universal",
+  "version": "1.1.0-id6-universal",
   "target": "qnx650-armv7le-hu-omap",
   "compiled": true,
   "mbedtls": "${ENABLE_MBEDTLS}",

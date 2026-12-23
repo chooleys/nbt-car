@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.0.10-id6-universal (QNX 6.5.0 armv7 | 6WAHud-Sub18043+Nav10030+Paced8200)\n");
+            std::printf("nbt-carlinkd 1.1.0-id6-universal (QNX 6.5.0 armv7 | 6WA-Fuel+Lanes+SpeedCam+GpsSpeedFeed+AutoDayNight+LiveSettings)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -321,8 +321,10 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.0.10-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d)\n",
-                cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0);
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.1.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
+                cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
+                cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
+                cfg.auto_start_fullscreen, cfg.auto_day_night);
     print_wfd_wifi_credentials();
     print_ble_preview(cfg);
 
@@ -436,20 +438,24 @@ int main(int argc, char** argv) {
 
     // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (Auto-Connect + Beacon :17239)
     carlink::protocol::CarlifeHuCallbacks carlife_cbs;
-    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &bmw_audio, &set_projection_visible, &rvc_preempted, &hmi_foreground, &bmw_input_ptr](
+    carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &bmw_audio, &set_projection_visible, &rvc_preempted, &hmi_foreground, &bmw_input_ptr, &cfg](
                                        carlink::SessionState st, const std::string& info) {
         session_state = st;
         push_hmi_status(hmi_fd, st, info);
         if (st == carlink::STATE_STREAMING) {
-            // Auto-present fullscreen CarLife+ & activate demand-driven BMW audio
-            hmi_foreground = true;
             bmw_audio.on_session_started();
             video_renderer.ensure_mmr_connected();
-            if (!rvc_preempted) {
+            if (bmw_input_ptr) bmw_input_ptr->set_cluster_streaming(true);
+            if (cfg.auto_start_fullscreen != 0) {
+                hmi_foreground = true;
+                if (!rvc_preempted) {
+                    set_projection_visible(true);
+                }
+            } else if (hmi_foreground && !rvc_preempted) {
                 set_projection_visible(true);
             }
         } else if (st == carlink::STATE_IDLE) {
-            if (bmw_input_ptr) bmw_input_ptr->clear_cluster_nav();
+            if (bmw_input_ptr) bmw_input_ptr->set_cluster_streaming(false);
             bmw_audio.on_session_ended();
             video_renderer.release_session();
             set_projection_visible(false);
@@ -489,6 +495,11 @@ int main(int argc, char** argv) {
     carlife_cbs.on_nav_turn_info = [&bmw_input_ptr](const carlink::protocol::CarlifeNavTurnInfo& nav) {
         if (bmw_input_ptr) {
             bmw_input_ptr->update_cluster_nav(nav.active, nav.next_turn, nav.remain_dist_m, nav.road_name);
+        }
+    };
+    carlife_cbs.on_navi_assist_info = [&bmw_input_ptr](const carlink::protocol::CarlifeNaviAssistInfo& a) {
+        if (bmw_input_ptr) {
+            bmw_input_ptr->update_cluster_assist(a.active, a.assistant_type, a.camera_speed, a.remain_dist_m);
         }
     };
     carlink::protocol::CarlifeHuServer carlife_hu(cfg, carlife_cbs);
@@ -542,9 +553,40 @@ int main(int argc, char** argv) {
             set_projection_visible(true);
         }
     };
+    input_cbs.on_car_speed = [&carlife_hu](int32_t speed_kmh, uint64_t ts_ms) {
+        carlife_hu.send_car_speed(speed_kmh, ts_ms);
+    };
+    input_cbs.on_car_gps = [&carlife_hu](const carlink::protocol::CarlifeCarGpsData& gps) {
+        carlife_hu.send_car_gps(gps);
+    };
+    input_cbs.on_car_gear = [&carlife_hu](int32_t cl_gear) {
+        carlife_hu.send_car_gear(cl_gear);
+    };
     carlink::BmwInputManager bmw_input(cfg, hu_prof.has_touchscreen, input_cbs);
     bmw_input_ptr = &bmw_input;
     bmw_input.start();
+
+    // Seed initial BMW CDS Day/Night & Fuel state if HmiMain3D plugin already cached them in /dev/shmem
+    {
+        FILE* fdn = std::fopen(carlink::kShmemDayNight, "r");
+        if (fdn) {
+            int dn = 0;
+            if (std::fscanf(fdn, "%d", &dn) == 1 && (dn == 1 || dn == 2)) {
+                std::printf("[DAEMON] Loaded cached BMW CDS dayNight=%d (%s)\n", dn, dn == 2 ? "NIGHT" : "DAY");
+                carlife_hu.send_day_night_mode(dn == 2);
+            }
+            std::fclose(fdn);
+        }
+        FILE* ff = std::fopen(carlink::kShmemFuel, "r");
+        if (ff) {
+            int pct = -1, rng = -1;
+            if (std::fscanf(ff, "%d %d", &pct, &rng) >= 1 && pct >= 0 && pct <= 100) {
+                std::printf("[DAEMON] Loaded cached BMW CDS fuel=%d%% range=%dkm\n", pct, rng);
+                bmw_input.set_cluster_fuel(pct, rng);
+            }
+            std::fclose(ff);
+        }
+    }
 
     // Wire WFD RTSP M1-M7 Sink Engine
     carlink::protocol::WfdCallbacks wfd_cbs;
@@ -816,6 +858,41 @@ int main(int argc, char** argv) {
                             if (cl_key > 0) carlife_hu.send_hard_key(cl_key);
                         }
                         ucar_session.send_idrive_input(msg.arg0, msg.arg1);
+                        break;
+                    }
+                    case carlink::IPC_SETTINGS_RELOAD: {
+                        carlink::DaemonConfig next_cfg;
+                        if (carlink::load_config(cfg_path, &next_cfg)) {
+                            cfg.hud_6wa_enable        = next_cfg.hud_6wa_enable;
+                            cfg.rvc_auto_yield        = next_cfg.rvc_auto_yield;
+                            cfg.car_gps_speed_feed    = next_cfg.car_gps_speed_feed;
+                            cfg.auto_start_fullscreen = next_cfg.auto_start_fullscreen;
+                            cfg.auto_day_night        = next_cfg.auto_day_night;
+                            cfg.knob_mode             = next_cfg.knob_mode;
+                            bmw_input.set_cluster_enabled(cfg.hud_6wa_enable != 0);
+                            bmw_input.set_rvc_auto_yield_enabled(cfg.rvc_auto_yield != 0);
+                            bmw_input.set_car_sensor_feed_enabled(cfg.car_gps_speed_feed != 0);
+                            carlife_hu.set_car_sensor_feed_enabled(cfg.car_gps_speed_feed != 0);
+                            carlife_hu.set_auto_day_night_enabled(cfg.auto_day_night != 0);
+                            std::printf("[DAEMON] Hot-reloaded settings: 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d knob=%d\n",
+                                        cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
+                                        cfg.auto_start_fullscreen, cfg.auto_day_night, cfg.knob_mode);
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_DAYNIGHT: {
+                        if (msg.arg0 == 1 || msg.arg0 == 2) {
+                            bool is_night = (msg.arg0 == 2);
+                            std::printf("[DAEMON] BMW CDS Day/Night -> %s (auto=%d)\n",
+                                        is_night ? "NIGHT" : "DAY", cfg.auto_day_night);
+                            carlife_hu.send_day_night_mode(is_night);
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_FUEL: {
+                        if (msg.arg0 >= 0 && msg.arg0 <= 100) {
+                            bmw_input.set_cluster_fuel(msg.arg0, msg.arg1);
+                        }
                         break;
                     }
                     default:

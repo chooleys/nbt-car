@@ -1,6 +1,7 @@
 #pragma once
 
 #include "carlink_ipc.hpp"
+#include "carlife_hu.hpp"
 
 #include <stdint.h>
 #include <functional>
@@ -40,6 +41,11 @@ struct BmwInputCallbacks {
     // Reverse gear / PDC safety preemption (MOST FBlock 0x05 fkt 0x228 gear + 0x621 speed)
     // preempt=true on Reverse gear; preempt=false when Park, speed > 15 km/h, or 10s after leaving R
     std::function<void(bool preempt)> on_rvc_preempt;
+
+    // Original BMW MOST Vehicle Telemetry -> CarLife+ Navigation feedback
+    std::function<void(int32_t speed_kmh, uint64_t ts_ms)> on_car_speed;
+    std::function<void(const protocol::CarlifeCarGpsData& gps)> on_car_gps;
+    std::function<void(int32_t carlife_gear)> on_car_gear;
 };
 
 /**
@@ -65,8 +71,14 @@ public:
     // Periodic timer tick (fires instant long-press feedback & 6WA cluster nav auto-timeout)
     void on_timer_tick();
 
-    // Update or clear BMW F-series 6WA half-LCD instrument cluster Turn-by-Turn navigation (MOST FB 82/00)
+    // Update or clear BMW F-series 6WA half-LCD instrument cluster (Nav + Cruise + Speed-Limit + Fuel% + Lanes)
     void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m, const std::string& road_name);
+    void update_cluster_assist(bool active, int32_t assistant_type, int32_t camera_speed, int32_t remain_dist_m);
+    void set_cluster_fuel(int fuel_pct, int range_km);
+    void set_cluster_streaming(bool streaming);
+    void set_cluster_enabled(bool enabled);
+    void set_rvc_auto_yield_enabled(bool enabled);
+    void set_car_sensor_feed_enabled(bool enabled);
     void clear_cluster_nav();
     bool is_cluster_hud_ready(uint16_t* out_host_addr = nullptr) const;
 

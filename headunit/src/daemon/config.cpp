@@ -18,9 +18,15 @@ static void set_defaults(DaemonConfig* cfg) {
     cfg->height        = 0;
     cfg->fps           = 30;
     cfg->dpi           = 0;   // auto-detect (160 for 8.8", 180 for 10.25", or NBT_VID_DPI)
-    cfg->knob_mode     = 0;   // focus navigation first for non-touch F30
-    cfg->audio_backend = 0;   // BT A2DP passthrough in Phase 1
-    cfg->log_level     = 2;
+    cfg->knob_mode             = 0;   // focus navigation first for non-touch F30
+    cfg->audio_backend         = 0;   // BT A2DP passthrough in Phase 1
+    cfg->log_level             = 2;
+    cfg->hud_6wa_enable        = 1;   // 6WA cluster display ON by default
+    cfg->rvc_auto_yield        = 1;   // Reverse gear RVC/PDC auto-yield ON by default
+    cfg->car_gps_speed_feed    = 1;   // BMW speed + shark-fin GPS feedback ON by default
+    cfg->auto_start_fullscreen = 1;   // Auto-start & auto-fullscreen ON by default
+    cfg->auto_day_night        = 1;   // Headlight auto day/night ON by default
+    cfg->fuel_tank_liters      = 60;  // BMW F30/F35 3-Series 60L tank capacity
 }
 
 static void trim_crlf(char* s) {
@@ -79,6 +85,19 @@ bool load_config(const char* path, DaemonConfig* out_cfg) {
             out_cfg->audio_backend = std::atoi(val);
         } else if (std::strcmp(key, "log_level") == 0) {
             out_cfg->log_level = std::atoi(val);
+        } else if (std::strcmp(key, "hud_6wa_enable") == 0) {
+            out_cfg->hud_6wa_enable = (std::atoi(val) != 0) ? 1 : 0;
+        } else if (std::strcmp(key, "rvc_auto_yield") == 0) {
+            out_cfg->rvc_auto_yield = (std::atoi(val) != 0) ? 1 : 0;
+        } else if (std::strcmp(key, "car_gps_speed_feed") == 0) {
+            out_cfg->car_gps_speed_feed = (std::atoi(val) != 0) ? 1 : 0;
+        } else if (std::strcmp(key, "auto_start_fullscreen") == 0) {
+            out_cfg->auto_start_fullscreen = (std::atoi(val) != 0) ? 1 : 0;
+        } else if (std::strcmp(key, "auto_day_night") == 0) {
+            out_cfg->auto_day_night = (std::atoi(val) != 0) ? 1 : 0;
+        } else if (std::strcmp(key, "fuel_tank_liters") == 0) {
+            int l = std::atoi(val);
+            if (l >= 20 && l <= 120) out_cfg->fuel_tank_liters = l;
         }
     }
 

@@ -24,6 +24,10 @@
       <raAction id="83"/>
       <raAction id="87"/>
       <raAction id="91"/>
+      <raAction id="95"/>
+      <raAction id="99"/>
+      <raAction id="103"/>
+      <raAction id="107"/>
       <raAction id="411"/>
       <raAction id="412"/>
       <raAction id="413"/>
@@ -50,6 +54,14 @@
       <textIdModel id="89" textId="25"><synonyms/></textIdModel>
       <raBoolModel id="92"/>
       <textIdModel id="93" textId="26"><synonyms/></textIdModel>
+      <raBoolModel id="96"/>
+      <textIdModel id="97" textId="32"><synonyms/></textIdModel>
+      <raBoolModel id="100"/>
+      <textIdModel id="101" textId="33"><synonyms/></textIdModel>
+      <raBoolModel id="104"/>
+      <textIdModel id="105" textId="34"><synonyms/></textIdModel>
+      <raBoolModel id="108"/>
+      <textIdModel id="109" textId="35"><synonyms/></textIdModel>
 
       <textIdModel id="400" textId="29"><synonyms/></textIdModel>
       <textIdModel id="404" textId="30"><synonyms/></textIdModel>
@@ -126,7 +138,12 @@
         </properties>
         <components>
           <label id="431" model="430"/>
-          <checkbox action="83" id="86" model="84" textModel="85" text="Auto Start"/>
+          <checkbox action="95" id="98" model="96" textModel="97" text="6WA Cluster Nav"/>
+          <checkbox action="99" id="102" model="100" textModel="101" text="Auto Reverse Camera"/>
+          <checkbox action="103" id="106" model="104" textModel="105" text="Car Speed+GPS Feed"/>
+          <checkbox action="83" id="86" model="84" textModel="85" text="Auto Start &amp; Fullscreen"/>
+          <checkbox action="107" id="110" model="108" textModel="109" text="Auto Day/Night Mode"/>
+          <separator id="409"/>
           <checkbox action="87" id="90" model="88" textModel="89" text="Virtual Cursor Mode"/>
           <checkbox action="91" id="94" model="92" textModel="93" text="Use Wi-Fi Direct (wfd0)"/>
           <separator id="410"/>

@@ -58,6 +58,14 @@ static const unsigned kActKnobMode    = 87;
 static const unsigned kModelKnobMode  = 88;
 static const unsigned kActUseWfd      = 91;
 static const unsigned kModelUseWfd    = 92;
+static const unsigned kActHud6wa      = 95;
+static const unsigned kModelHud6wa    = 96;
+static const unsigned kActRvcYield    = 99;
+static const unsigned kModelRvcYield  = 100;
+static const unsigned kActGpsFeed     = 103;
+static const unsigned kModelGpsFeed   = 104;
+static const unsigned kActDayNight    = 107;
+static const unsigned kModelDayNight  = 108;
 static const unsigned kModelAbout     = 37;
 static const unsigned kActPfInstall   = 411;
 static const unsigned kActPfCheck     = 412;
@@ -77,9 +85,18 @@ struct BmwBasicString {
     char* m_data;
 };
 
+struct BmwBasicString16 {
+    unsigned short* m_data;
+};
+
 struct BmwActionDelegate {
     void* object;
     bool (*stub)(void* object, const void* parcel);
+};
+
+struct BmwCdsDelegate {
+    void* object;
+    bool (*stub)(void* object, const BmwBasicString16* value);
 };
 
 typedef void (*fn_bstr_ctor_t)(BmwBasicString*, const char*);
@@ -96,6 +113,7 @@ typedef void (*fn_plugin_post_t)(void* self, void* runnable, unsigned delay_ms);
 typedef void (*fn_update_bool_t)(void* self, unsigned model_id, bool value);
 typedef void (*fn_update_str_t)(void* self, unsigned model_id, const BmwBasicString* text);
 typedef void (*fn_parcel_read_bool_t)(const void* parcel, bool* out_val);
+typedef void (*fn_cds_add_handler_t)(void* self, BmwBasicString* prop, unsigned id, const BmwCdsDelegate* dlg);
 
 struct BmwRunnable {
     void** vptr;
@@ -114,6 +132,7 @@ struct BmwApi {
     fn_update_bool_t      update_bool;
     fn_update_str_t       update_str;
     fn_parcel_read_bool_t parcel_read_bool;
+    fn_cds_add_handler_t  cds_add_handler;
     void**                runnable_vtbl;
 };
 
@@ -134,6 +153,15 @@ int         g_hold_tries = 0;
 bool g_auto_start  = true;
 bool g_knob_cursor = false;
 bool g_use_wfd     = false;
+bool g_hud_6wa     = true;
+bool g_rvc_yield   = true;
+bool g_gps_feed    = true;
+bool g_day_night   = true;
+int  g_tank_liters = 60;
+bool g_cds_bound   = false;
+int  g_last_dn     = -1;
+int  g_last_fuel_p = -1;
+int  g_last_fuel_r = -1;
 char g_last_pf_msg[96] = "";
 
 void hmi_log(const char* msg) {
@@ -323,6 +351,11 @@ void load_settings_from_disk() {
     g_auto_start  = !file_exists(kAutoStartFlag);
     g_knob_cursor = false;
     g_use_wfd     = false;
+    g_hud_6wa     = true;
+    g_rvc_yield   = true;
+    g_gps_feed    = true;
+    g_day_night   = true;
+    g_tank_liters = 60;
 
     FILE* fp = std::fopen(carlink::kDefaultConfig, "r");
     if (!fp) return;
@@ -339,6 +372,15 @@ void load_settings_from_disk() {
         trim_inplace(v);
         if (std::strcmp(k, "knob_mode") == 0) g_knob_cursor = (std::atoi(v) != 0);
         else if (std::strcmp(k, "wifi_iface") == 0) g_use_wfd = (std::strcmp(v, "wfd0") == 0);
+        else if (std::strcmp(k, "hud_6wa_enable") == 0) g_hud_6wa = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "rvc_auto_yield") == 0) g_rvc_yield = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "car_gps_speed_feed") == 0) g_gps_feed = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "auto_start_fullscreen") == 0) g_auto_start = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "auto_day_night") == 0) g_day_night = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "fuel_tank_liters") == 0) {
+            int l = std::atoi(v);
+            if (l >= 20 && l <= 120) g_tank_liters = l;
+        }
     }
     std::fclose(fp);
 }
@@ -509,9 +551,13 @@ void* delayed_autostart_worker(void* /*arg*/) {
 
 void refresh_settings_ui(void* self) {
     load_settings_from_disk();
+    set_model_bool(self, kModelHud6wa,    g_hud_6wa);
+    set_model_bool(self, kModelRvcYield,  g_rvc_yield);
+    set_model_bool(self, kModelGpsFeed,   g_gps_feed);
     set_model_bool(self, kModelAutoStart, g_auto_start);
-    set_model_bool(self, kModelKnobMode, g_knob_cursor);
-    set_model_bool(self, kModelUseWfd, g_use_wfd);
+    set_model_bool(self, kModelDayNight,  g_day_night);
+    set_model_bool(self, kModelKnobMode,  g_knob_cursor);
+    set_model_bool(self, kModelUseWfd,    g_use_wfd);
 
     bool running = ensure_ipc_connected();
     char wfd_pass[64] = "";
@@ -540,7 +586,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.0.10-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.1.0-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -575,10 +621,10 @@ void refresh_about_ui(void* self) {
         about, sizeof(about),
         "NBT-CarLink CarLife+ (BMW NBT EVO ID5/ID6)\n"
         "Version: v%s (QNX 6.5.0 ARMv7)\n"
-        "HMI Plugin: v1.0.10 (Pure-C Safe ABI)\n"
+        "HMI Plugin: v1.1.0 (Pure-C Safe ABI + CDS)\n"
         "Status: %s\n"
         "Wi-Fi: DIRECT-03 (Key: %s)\n"
-        "Features: 1280x480 IVA-HD | Audio/Mic | iDrive/MFL | 6WA HUD\n"
+        "Features: 6WA HUD/Fuel/SpeedLimit/Lanes | GPS+Speed | Auto Day/Night\n"
         "Install: /opt/carlink (Isolated from CarPlay & NBT-AAD)\n"
         "Repo: github.com/chooleys/nbt-car",
         ver,
@@ -629,6 +675,9 @@ bool resolve_bmw_api() {
         ::dlsym(RTLD_DEFAULT, "_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringIcEE"));
     g_api.parcel_read_bool = reinterpret_cast<fn_parcel_read_bool_t>(
         ::dlsym(RTLD_DEFAULT, "_ZNK3bmw6Parcel8readBoolERb"));
+    g_api.cds_add_handler = reinterpret_cast<fn_cds_add_handler_t>(
+        ::dlsym(RTLD_DEFAULT,
+                "_ZN3bmw9PluginApp33cdsAddPropertyChangedEventHandlerERNS_11BasicStringIcEEjRKNS_8DelegateIbRKNS1_ItEEvvvEE"));
     g_api.runnable_vtbl = reinterpret_cast<void**>(
         ::dlsym(RTLD_DEFAULT, "_ZTVN3bmw8RunnableE"));
 
@@ -680,7 +729,41 @@ bool on_act_auto_start(void* self, const void* /*parcel*/) {
         FILE* fp = std::fopen(kAutoStartFlag, "w");
         if (fp) { std::fputs("off\n", fp); std::fclose(fp); }
     }
+    save_ini_key("auto_start_fullscreen", g_auto_start ? "1" : "0");
     set_model_bool(self, kModelAutoStart, g_auto_start);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
+    return true;
+}
+
+bool on_act_hud_6wa(void* self, const void* /*parcel*/) {
+    g_hud_6wa = !g_hud_6wa;
+    save_ini_key("hud_6wa_enable", g_hud_6wa ? "1" : "0");
+    set_model_bool(self, kModelHud6wa, g_hud_6wa);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
+    return true;
+}
+
+bool on_act_rvc_yield(void* self, const void* /*parcel*/) {
+    g_rvc_yield = !g_rvc_yield;
+    save_ini_key("rvc_auto_yield", g_rvc_yield ? "1" : "0");
+    set_model_bool(self, kModelRvcYield, g_rvc_yield);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
+    return true;
+}
+
+bool on_act_gps_feed(void* self, const void* /*parcel*/) {
+    g_gps_feed = !g_gps_feed;
+    save_ini_key("car_gps_speed_feed", g_gps_feed ? "1" : "0");
+    set_model_bool(self, kModelGpsFeed, g_gps_feed);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
+    return true;
+}
+
+bool on_act_day_night(void* self, const void* /*parcel*/) {
+    g_day_night = !g_day_night;
+    save_ini_key("auto_day_night", g_day_night ? "1" : "0");
+    set_model_bool(self, kModelDayNight, g_day_night);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
     return true;
 }
 
@@ -688,6 +771,7 @@ bool on_act_knob_mode(void* self, const void* /*parcel*/) {
     g_knob_cursor = !g_knob_cursor;
     save_ini_key("knob_mode", g_knob_cursor ? "1" : "0");
     set_model_bool(self, kModelKnobMode, g_knob_cursor);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
     return true;
 }
 
@@ -695,6 +779,7 @@ bool on_act_use_wfd(void* self, const void* /*parcel*/) {
     g_use_wfd = !g_use_wfd;
     save_ini_key("wifi_iface", g_use_wfd ? "wfd0" : "uap0");
     set_model_bool(self, kModelUseWfd, g_use_wfd);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
     return true;
 }
 
@@ -796,10 +881,120 @@ bool on_proj_visible(void* /*self*/, const void* parcel) {
     return true;
 }
 
+// ---- Pure-C BMW CDS Telemetry Callbacks (vehicle.dayNightChangeOver & sensors.fuel) ----
+void cds_utf16_to_ascii(const BmwBasicString16* value, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!value || !value->m_data) return;
+    const unsigned short* p = value->m_data;
+    size_t n = 0;
+    while (p[n] != 0 && n + 1 < cap) {
+        out[n] = (p[n] < 0x80U) ? static_cast<char>(p[n]) : '?';
+        ++n;
+    }
+    out[n] = '\0';
+}
+
+int cds_json_int(const char* json, const char* key, int fallback) {
+    if (!json || !key) return fallback;
+    const char* p = std::strstr(json, key);
+    if (!p) return fallback;
+    p = std::strchr(p, ':');
+    if (!p) return fallback;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '"') ++p;
+    if ((*p >= '0' && *p <= '9') || *p == '-') {
+        return std::atoi(p);
+    }
+    return fallback;
+}
+
+bool on_cds_day_night(void* /*app*/, const BmwBasicString16* value) {
+    char text[160];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    int v = cds_json_int(text, "dayNightChangeOver", -1);
+    if (v != 1 && v != 2) return true;
+    if (v != g_last_dn) {
+        g_last_dn = v;
+        char logbuf[128];
+        std::snprintf(logbuf, sizeof(logbuf), "CDS vehicle.dayNightChangeOver=%d (%s)", v, v == 2 ? "NIGHT" : "DAY");
+        hmi_log(logbuf);
+        FILE* fp = std::fopen(carlink::kShmemDayNight, "w");
+        if (fp) {
+            std::fprintf(fp, "%d\n", v);
+            std::fclose(fp);
+        }
+        send_ipc_event(carlink::IPC_CAR_DAYNIGHT, v, 0);
+    }
+    return true;
+}
+
+bool on_cds_fuel(void* /*app*/, const BmwBasicString16* value) {
+    char text[192];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    // BMW CDS sensors.fuel JSON: {"fuel":{"range":522,"reserve":0,"tanklevel":39}} (liters on F30/F35 60L tank)
+    int liters = cds_json_int(text, "tanklevel", -1);
+    if (liters < 0) liters = cds_json_int(text, "tankLevel", -1);
+    if (liters < 0) liters = cds_json_int(text, "level", -1);
+    int range = cds_json_int(text, "range", -1);
+    if (range >= 4095) range = -1; // BMW invalid sentinel
+    if (liters < 0 || liters > 250) return true;
+
+    int tank = (g_tank_liters >= 20 && g_tank_liters <= 120) ? g_tank_liters : 60;
+    int pct  = (liters <= tank) ? ((liters * 100 + tank / 2) / tank) : liters;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    if (pct != g_last_fuel_p || range != g_last_fuel_r) {
+        g_last_fuel_p = pct;
+        g_last_fuel_r = range;
+        char logbuf[128];
+        std::snprintf(logbuf, sizeof(logbuf), "CDS sensors.fuel: tank=%dL -> %d%% range=%dkm", liters, pct, range);
+        hmi_log(logbuf);
+        FILE* fp = std::fopen(carlink::kShmemFuel, "w");
+        if (fp) {
+            std::fprintf(fp, "%d %d %d\n", pct, range, liters);
+            std::fclose(fp);
+        }
+        send_ipc_event(carlink::IPC_CAR_FUEL, pct, range);
+    }
+    return true;
+}
+
+void bind_cds_properties_once(void* self) {
+    if (g_cds_bound || !self || !g_api.bstr_ctor || !g_api.bstr_dtor) return;
+    g_cds_bound = true;
+    if (!g_api.cds_add_handler) {
+        hmi_log("CDS symbol cdsAddPropertyChangedEventHandler not resolved; skipping CDS bind");
+        return;
+    }
+    load_settings_from_disk();
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "vehicle.dayNightChangeOver");
+        BmwCdsDelegate dlg = {self, &on_cds_day_night};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: vehicle.dayNightChangeOver");
+    }
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "sensors.fuel");
+        BmwCdsDelegate dlg = {self, &on_cds_fuel};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: sensors.fuel");
+    }
+}
+
 void runnable_noop(void* /*r*/) {}
 
 void poll_runnable_tick(void* /*r*/) {
     if (g_finalized || !g_app) return;
+
+    if (!g_cds_bound) {
+        bind_cds_properties_once(g_app);
+    }
 
     const bool streaming = is_overlay_streaming();
     if (streaming && !g_was_streaming) {
@@ -853,6 +1048,10 @@ bool app_on_init(void* self) {
     reg_action(self, kActStop,        &on_act_stop);
     reg_action(self, kActRestart,     &on_act_restart);
     reg_action(self, kActAutoStart,   &on_act_auto_start);
+    reg_action(self, kActHud6wa,      &on_act_hud_6wa);
+    reg_action(self, kActRvcYield,    &on_act_rvc_yield);
+    reg_action(self, kActGpsFeed,     &on_act_gps_feed);
+    reg_action(self, kActDayNight,    &on_act_day_night);
     reg_action(self, kActKnobMode,    &on_act_knob_mode);
     reg_action(self, kActUseWfd,      &on_act_use_wfd);
     reg_action(self, kActPfInstall,   &on_act_pf_install);

@@ -514,11 +514,25 @@ struct BmwInputManager::Impl {
     int               hud_canvas_h;
     bool              hud_size_queried;
     bool              hud_allow_unicode;     // Auto-falls back to ASCII if 6WA rejects CJK text
-    int               hud_last_turn_kind;
+    uint64_t          hud_last_scene_sig;    // Deduplicates polygon redraws when vector graphics unchanged
     std::string       hud_last_dist_num;
     std::string       hud_last_dist_unit;
     std::string       hud_last_street;
-    uint64_t          hud_last_update_ms;
+    bool              hud_enabled;           // Live setting: hud_6wa_enable
+    bool              hud_streaming;         // True while CarLife+ connected (enables Cruise Mode!)
+    bool              hud_nav_active;        // Mode 1: active TBT route (0x10030)
+    int32_t           hud_nav_turn;
+    int32_t           hud_nav_dist_m;
+    std::string       hud_nav_road;
+    uint64_t          hud_nav_ms;
+    bool              hud_assist_active;     // Mode 2 / badge: speed camera / limit (0x10047)
+    int32_t           hud_assist_type;
+    int32_t           hud_assist_speed;
+    int32_t           hud_assist_dist_m;
+    uint64_t          hud_assist_ms;
+    int               hud_fuel_pct;          // -1=unknown, 0..100 from BMW CDS sensors.fuel
+    int               hud_fuel_range_km;     // -1=unknown, km from BMW CDS sensors.fuel
+    int               hud_car_speed_kmh;     // Latest MOST 05/00 fkt 0x621 speed (km/h)
     struct RecentHudCall {
         uint16_t fkt;
         uint16_t handle;
@@ -540,6 +554,17 @@ struct BmwInputManager::Impl {
     std::vector<InFlightHudCall>   hud_in_flight;
     uint32_t                       hud_acks_logged;
     uint32_t                       hud_errs_logged;
+
+    // Live runtime flags & MOST shark-fin GPS / Speed / Gear telemetry state
+    volatile bool     rvc_auto_yield_enabled;
+    volatile bool     car_sensor_feed_enabled;
+    uint64_t          last_speed_emit_ms;
+    int32_t           last_speed_emitted_kmh;
+    int32_t           last_carlife_gear;
+    uint32_t          gps_sats_used;
+    int               gps_ext_heading_deg;
+    uint8_t           gps_last_sec;
+    uint64_t          gps_last_emit_ms;
 
     // CCS35up & CCS rotary / button state
     int               ccs35_inst; // auto-latched front controller instance (e.g. 0x03, 0x10, 0x05)
@@ -606,11 +631,33 @@ struct BmwInputManager::Impl {
           hud_canvas_h(77),
           hud_size_queried(false),
           hud_allow_unicode(true),
-          hud_last_turn_kind(-1),
-          hud_last_update_ms(0),
+          hud_last_scene_sig(0),
+          hud_enabled(c.hud_6wa_enable != 0),
+          hud_streaming(false),
+          hud_nav_active(false),
+          hud_nav_turn(1),
+          hud_nav_dist_m(0),
+          hud_nav_ms(0),
+          hud_assist_active(false),
+          hud_assist_type(0),
+          hud_assist_speed(0),
+          hud_assist_dist_m(0),
+          hud_assist_ms(0),
+          hud_fuel_pct(-1),
+          hud_fuel_range_km(-1),
+          hud_car_speed_kmh(-1),
           hud_recent_idx(0),
           hud_acks_logged(0),
           hud_errs_logged(0),
+          rvc_auto_yield_enabled(c.rvc_auto_yield != 0),
+          car_sensor_feed_enabled(c.car_gps_speed_feed != 0),
+          last_speed_emit_ms(0),
+          last_speed_emitted_kmh(-1),
+          last_carlife_gear(-1),
+          gps_sats_used(0),
+          gps_ext_heading_deg(-1),
+          gps_last_sec(255),
+          gps_last_emit_ms(0),
           ccs35_inst(-1),
           last_pos(-1),
           tilt_key(0),
@@ -994,7 +1041,7 @@ struct BmwInputManager::Impl {
         self->hud_host_addr      = 0;
         self->hud_panel_on       = false;
         self->hud_size_queried   = false;
-        self->hud_last_turn_kind = -1;
+        self->hud_last_scene_sig = 0;
         self->hud_queue.clear();
         self->hud_in_flight.clear();
         pthread_mutex_unlock(&self->hud_mu);
@@ -1043,7 +1090,7 @@ struct BmwInputManager::Impl {
                     hud_factory_nav    = false;
                     hud_panel_on       = false;
                     hud_visible_buf    = hud6wa::kHandleBufB;
-                    hud_last_turn_kind = -1;
+                    hud_last_scene_sig = 0;
                     hud_queue.clear();
                     hud_in_flight.clear();
                 }
@@ -1128,6 +1175,10 @@ struct BmwInputManager::Impl {
             handle_mfl_status(inst, fkt, d, pay_len);
         } else if (fblock == 0x05U && inst == 0x00U) {
             handle_vehicle_status(fkt, d, pay_len);
+        } else if (fblock == 0x52U && inst == 0x00U && fkt == 0x440U) {
+            handle_most_gps_raw(d, pay_len);
+        } else if (fblock == 0xCDU && inst == 0x01U) {
+            handle_most_gps_ext(fkt, d, pay_len);
         } else if (fblock == 0x20U) {
             if (fkt == 0x0C08U) {
                 handle_volume_status(d, pay_len);
@@ -1139,6 +1190,64 @@ struct BmwInputManager::Impl {
         }
     }
 
+    // Observe-only BMW Shark-Fin GPS & Dead-Reckoning Heading (MOST 52/00 fkt 0x440 & CD/01 fkt 0xC00/0x203)
+    void handle_most_gps_ext(uint16_t fkt, const uint8_t* d, size_t n) {
+        if (!d) return;
+        if (fkt == 0xC00U && n >= 7) {
+            gps_sats_used = d[6];
+        } else if (fkt == 0x203U && n >= 1 && d[0] != 0xFFU) {
+            // BMW anticlockwise 360/256 deg -> clockwise 0..359 deg from true north
+            unsigned cw = ((256U - static_cast<unsigned>(d[0])) & 0xFFU) * 360U / 256U;
+            gps_ext_heading_deg = static_cast<int>(cw % 360U);
+        }
+    }
+
+    void handle_most_gps_raw(const uint8_t* d, size_t n) {
+        if (!d || n < 8 || !car_sensor_feed_enabled || !cbs.on_car_gps) return;
+        uint32_t lon_raw = (static_cast<uint32_t>(d[0]) << 24) | (static_cast<uint32_t>(d[1]) << 16) |
+                           (static_cast<uint32_t>(d[2]) << 8)  | static_cast<uint32_t>(d[3]);
+        uint32_t lat_raw = (static_cast<uint32_t>(d[4]) << 24) | (static_cast<uint32_t>(d[5]) << 16) |
+                           (static_cast<uint32_t>(d[6]) << 8)  | static_cast<uint32_t>(d[7]);
+        if (lon_raw == 0xFFFFFFFFU || lat_raw == 0xFFFFFFFFU || (lon_raw == 0 && lat_raw == 0)) return;
+
+        const uint64_t now = mono_ms();
+        const uint8_t utc_sec = (n >= 23) ? d[22] : static_cast<uint8_t>((now / 1000ULL) & 0xFFU);
+        if (utc_sec == gps_last_sec && (now - gps_last_emit_ms) < 900ULL) return; // Dedupe per-receiver copies
+        gps_last_sec     = utc_sec;
+        gps_last_emit_ms = now;
+
+        // BMW semi32 (360 / 2^32 deg per unit) -> CarLife degrees * 1e6
+        double lon_e6 = static_cast<double>(static_cast<int32_t>(lon_raw)) * (360000000.0 / 4294967296.0);
+        double lat_e6 = static_cast<double>(static_cast<int32_t>(lat_raw)) * (360000000.0 / 4294967296.0);
+        if (lat_e6 < -90000000.0 || lat_e6 > 90000000.0) return;
+
+        protocol::CarlifeCarGpsData gps;
+        std::memset(&gps, 0, sizeof(gps));
+        gps.lat_e6       = static_cast<int32_t>(lat_e6 >= 0.0 ? lat_e6 + 0.5 : lat_e6 - 0.5);
+        gps.lon_e6       = static_cast<int32_t>(lon_e6 >= 0.0 ? lon_e6 + 0.5 : lon_e6 - 0.5);
+        gps.fix          = 1U;
+        gps.sats_used    = gps_sats_used;
+        gps.timestamp_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
+
+        if (n >= 23) {
+            gps.fix      = (d[8] > 0) ? 1U : 0U;
+            gps.hdop_x10 = d[9];
+            gps.vdop_x10 = d[10];
+            int16_t spd_cm_s = static_cast<int16_t>((static_cast<uint16_t>(d[11]) << 8) | d[12]);
+            if (spd_cm_s > 0) gps.speed_kmh = static_cast<uint32_t>((static_cast<int>(spd_cm_s) * 36 + 500) / 1000);
+            unsigned cw_hdg = ((256U - static_cast<unsigned>(d[13])) & 0xFFU) * 360U / 256U;
+            gps.heading_deg = (gps_ext_heading_deg >= 0) ? static_cast<uint32_t>(gps_ext_heading_deg) : (cw_hdg % 360U);
+            int16_t h10 = static_cast<int16_t>((static_cast<uint16_t>(d[14]) << 8) | d[15]);
+            gps.height_m = static_cast<int32_t>(h10) * 10;
+            uint16_t yr  = static_cast<uint16_t>((static_cast<uint16_t>(d[16]) << 8) | d[17]);
+            if (yr >= 2000U && yr < 2200U && d[18] >= 1 && d[18] <= 12 && d[19] >= 1 && d[19] <= 31) {
+                gps.year = yr; gps.month = d[18]; gps.day = d[19];
+                gps.hrs  = d[20]; gps.min = d[21]; gps.sec = d[22];
+            }
+        }
+        cbs.on_car_gps(gps);
+    }
+
     // Observe-only BMW Vehicle Signals (MOST FBlock 0x05 inst 0x00, Op Status 0xC):
     //   fkt 0x228 gear:  1=N, 2=R (Reverse!), 3=P (Park), >=4=D (Drive)
     //   fkt 0x621 speed: BE16 in 1/64 km/h (960 = 15 km/h; auto-dismisses PDC after parking)
@@ -1147,16 +1256,27 @@ struct BmwInputManager::Impl {
         const uint64_t now = mono_ms();
         if (fkt == 0x228U && n >= 1) {
             const uint8_t gear = d[0];
+            // Feed gear to CarLife+ (CarlifeGearInfo: 1=P, 2=R, 3=N, 4=D)
+            if (car_sensor_feed_enabled && cbs.on_car_gear) {
+                int32_t cl_gear = -1;
+                if (gear == 3U) cl_gear = 1;
+                else if (gear == 2U) cl_gear = 2;
+                else if (gear == 1U) cl_gear = 3;
+                else if (gear >= 4U && gear <= 14U) cl_gear = 4;
+                if (cl_gear > 0 && cl_gear != last_carlife_gear) {
+                    last_carlife_gear = cl_gear;
+                    cbs.on_car_gear(cl_gear);
+                }
+            }
             if (gear == 2U) {
                 in_reverse_gear = true;
                 rvc_left_rev_ms = 0;
-                if (!rvc_yielded) {
+                if (rvc_auto_yield_enabled && !rvc_yielded) {
                     rvc_yielded = true;
                     std::printf("[BMW-RVC] Reverse gear (R) detected -> yielding CarLife+ for RVC/PDC\n");
                     if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(true);
                 }
             } else if (gear == 3U) {
-                // Park (P): safe to release RVC preemption after short settle
                 in_reverse_gear = false;
                 if (rvc_yielded) {
                     rvc_yielded     = false;
@@ -1173,12 +1293,31 @@ struct BmwInputManager::Impl {
             }
         } else if (fkt == 0x621U && n >= 2) {
             uint16_t raw = (static_cast<uint16_t>(d[0]) << 8) | d[1];
-            if (raw != 0xFFFFU && rvc_yielded && !in_reverse_gear && raw >= 960U) {
-                // Forward speed >= 15 km/h -> BMW auto-closes PDC/RVC camera
-                rvc_yielded     = false;
-                rvc_left_rev_ms = 0;
-                std::printf("[BMW-RVC] Speed >= 15 km/h -> restoring CarLife+ fullscreen\n");
-                if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(false);
+            if (raw != 0xFFFFU) {
+                int32_t kmh = static_cast<int32_t>((static_cast<uint32_t>(raw) + 32U) / 64U);
+                // Update cached car speed for cruise mode fallback & CarLife+ telemetry (max ~2 Hz)
+                if ((now - last_speed_emit_ms) >= 450ULL) {
+                    last_speed_emit_ms = now;
+                    pthread_mutex_lock(&hud_mu);
+                    bool cruise_speed_refresh = (hud_car_speed_kmh != kmh && hud_enabled && hud_streaming &&
+                                                 !hud_nav_active && !hud_assist_active && hud_fuel_pct < 0);
+                    hud_car_speed_kmh = kmh;
+                    pthread_mutex_unlock(&hud_mu);
+                    if (car_sensor_feed_enabled && cbs.on_car_speed && (kmh != last_speed_emitted_kmh || kmh > 0)) {
+                        last_speed_emitted_kmh = kmh;
+                        cbs.on_car_speed(kmh, static_cast<uint64_t>(std::time(nullptr)) * 1000ULL);
+                    }
+                    if (cruise_speed_refresh) {
+                        refresh_cluster_display();
+                    }
+                }
+                if (rvc_yielded && !in_reverse_gear && raw >= 960U) {
+                    // Forward speed >= 15 km/h -> BMW auto-closes PDC/RVC camera
+                    rvc_yielded     = false;
+                    rvc_left_rev_ms = 0;
+                    std::printf("[BMW-RVC] Speed >= 15 km/h -> restoring CarLife+ fullscreen\n");
+                    if (cbs.on_rvc_preempt) cbs.on_rvc_preempt(false);
+                }
             }
         }
     }
@@ -1865,8 +2004,10 @@ struct BmwInputManager::Impl {
                 int w = static_cast<int>(hud6wa::rd_be16(sz));
                 int hpx = static_cast<int>(hud6wa::rd_be16(sz + 2));
                 if (w >= 24 && hpx >= 24 && w <= 1023 && hpx <= 1023) {
+                    bool sz_changed = (hud_canvas_w != w || hud_canvas_h != hpx);
                     hud_canvas_w = w;
                     hud_canvas_h = hpx;
+                    if (sz_changed) hud_last_scene_sig = 0;
                     hud6wa::Rect gb = hud6wa::fit_glyph_box(w, hpx);
                     std::printf("[BMW-6WA] Cluster ImageGetSize -> %dx%d (glyph=%d,%d..%d,%d)\n",
                                 w, hpx, gb.x0, gb.y0, gb.x1, gb.y1);
@@ -1917,69 +2058,175 @@ struct BmwInputManager::Impl {
         pthread_mutex_unlock(&hud_mu);
     }
 
-    void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m, const std::string& road_name) {
-        if (!active) {
-            clear_cluster_nav();
+    static std::string assist_type_label(int32_t assist_type, int32_t cam_speed, bool allow_cjk) {
+        char buf[48];
+        if (!allow_cjk) {
+            if (cam_speed > 0) {
+                std::snprintf(buf, sizeof(buf), "LIMIT %d", static_cast<int>(cam_speed));
+                return buf;
+            }
+            return "CAMERA";
+        }
+        if (assist_type == 3) {
+            if (cam_speed > 0) { std::snprintf(buf, sizeof(buf), "区间限速%d", static_cast<int>(cam_speed)); return buf; }
+            return "区间测速";
+        }
+        if (assist_type == 2) return "闯红灯拍照";
+        if (cam_speed > 0) {
+            std::snprintf(buf, sizeof(buf), "限速%d", static_cast<int>(cam_speed));
+            return buf;
+        }
+        return "电子眼";
+    }
+
+    // Unified 3-mode 6WA renderer (Mode 1=Nav, Mode 2=Cruise Speed-Camera, Mode 3=Cruise Standby + Fuel%)
+    void refresh_cluster_display() {
+        bool need_clear = false;
+        bool need_drain = false;
+        pthread_mutex_lock(&hud_mu);
+        if (!hud_enabled || (!hud_streaming && !hud_nav_active && !hud_assist_active)) {
+            need_clear = hud_panel_on;
+            pthread_mutex_unlock(&hud_mu);
+            if (need_clear) clear_cluster_nav();
             return;
         }
-        pthread_mutex_lock(&hud_mu);
         if (hud_host_addr == 0 || hud_factory_nav) {
             static bool s_warned_no_hud = false;
-            if (!s_warned_no_hud) {
+            if (!s_warned_no_hud && (hud_nav_active || hud_assist_active)) {
                 s_warned_no_hud = true;
-                std::printf("[BMW-6WA] Skipping nav update: host=0x%04X factory_nav=%d\n",
+                std::printf("[BMW-6WA] Skipping 6WA render: host=0x%04X factory_nav=%d\n",
                             hud_host_addr, hud_factory_nav ? 1 : 0);
             }
             pthread_mutex_unlock(&hud_mu);
             return;
         }
-        const uint64_t now = mono_ms();
-        hud_last_update_ms = now;
 
         if (!hud_size_queried) {
             hud_size_queried = true;
             enqueue_hud_call_locked(hud6wa::kFktGetSize, hud6wa::pl_get_size(hud6wa::kHandleBufA), false);
         }
 
-        const hud6wa::TurnKind kind = hud6wa::map_carlife_turn(next_turn);
-        std::string dist_num, dist_unit;
-        hud6wa::format_distance(remain_dist_m, &dist_num, &dist_unit);
+        const bool nav_on    = hud_nav_active;
+        const bool assist_on = hud_assist_active && (hud_assist_speed > 0 || hud_assist_dist_m > 0);
+        const int  mode      = nav_on ? 1 : (assist_on ? 2 : 3);
 
-        const bool first_show   = !hud_panel_on;
-        const bool turn_changed = first_show || (static_cast<int>(kind) != hud_last_turn_kind);
-        const bool num_changed  = first_show || (dist_num != hud_last_dist_num);
-        const bool unit_changed = first_show || (dist_unit != hud_last_dist_unit);
-        const bool road_changed = first_show || (road_name != hud_last_street);
+        // Build clean, balanced text strings for h2 (street/status), h3 (big number), h4 (unit)
+        std::string dist_num, dist_unit, line2;
+        char fuel_tag[28] = "";
+        if (hud_fuel_pct >= 0) {
+            if (hud_allow_unicode) std::snprintf(fuel_tag, sizeof(fuel_tag), "油%d%%", hud_fuel_pct);
+            else                   std::snprintf(fuel_tag, sizeof(fuel_tag), "F%d%%", hud_fuel_pct);
+        }
 
-        // If nothing changed, avoid redundant MOST bus traffic
-        if (!turn_changed && !num_changed && !unit_changed && !road_changed) {
+        if (mode == 1) {
+            hud6wa::format_distance(hud_nav_dist_m, &dist_num, &dist_unit);
+            std::string cam_prefix;
+            if (assist_on && hud_assist_speed > 0) {
+                char cb[40];
+                if (hud_assist_dist_m > 0) {
+                    std::snprintf(cb, sizeof(cb), hud_allow_unicode ? "限%d %dm " : "L%d %dm ",
+                                  static_cast<int>(hud_assist_speed), static_cast<int>(hud_assist_dist_m));
+                } else {
+                    std::snprintf(cb, sizeof(cb), hud_allow_unicode ? "限%d " : "L%d ",
+                                  static_cast<int>(hud_assist_speed));
+                }
+                cam_prefix = cb;
+            }
+            if (!hud_nav_road.empty()) {
+                line2 = cam_prefix + hud_nav_road;
+                if (fuel_tag[0]) { line2 += " "; line2 += fuel_tag; }
+            } else if (!cam_prefix.empty()) {
+                line2 = cam_prefix + fuel_tag;
+            } else if (fuel_tag[0]) {
+                line2 = fuel_tag;
+            }
+        } else if (mode == 2) {
+            if (hud_assist_dist_m > 0) {
+                hud6wa::format_distance(hud_assist_dist_m, &dist_num, &dist_unit);
+            } else if (hud_assist_speed > 0) {
+                char sb[16];
+                std::snprintf(sb, sizeof(sb), "%d", static_cast<int>(hud_assist_speed));
+                dist_num  = sb;
+                dist_unit = "km/h";
+            }
+            line2 = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
+            if (fuel_tag[0]) { line2 += " "; line2 += fuel_tag; }
+        } else {
+            // Mode 3: Cruise Standby -> Big Fuel % (or live speed fallback) + Cruise/Range status
+            if (hud_fuel_pct >= 0) {
+                char fb[16];
+                std::snprintf(fb, sizeof(fb), "%d", hud_fuel_pct);
+                dist_num  = fb;
+                dist_unit = "%";
+                if (hud_fuel_range_km > 0) {
+                    char rb[48];
+                    std::snprintf(rb, sizeof(rb), hud_allow_unicode ? "巡航 续航%dkm" : "CRUISE %dkm",
+                                  hud_fuel_range_km);
+                    line2 = rb;
+                } else {
+                    line2 = hud_allow_unicode ? "巡航 油箱余量" : "CRUISE FUEL";
+                }
+            } else if (hud_car_speed_kmh >= 0) {
+                char sb[16];
+                std::snprintf(sb, sizeof(sb), "%d", hud_car_speed_kmh);
+                dist_num  = sb;
+                dist_unit = "km/h";
+                line2     = hud_allow_unicode ? "CarLife+ 巡航" : "CarLife+";
+            } else {
+                dist_num  = "";
+                dist_unit = "";
+                line2     = hud_allow_unicode ? "CarLife+ 巡航" : "CarLife+";
+            }
+        }
+
+        // Compute compact scene signature so polygons redraw ONLY when vector artwork actually changes
+        const int quant_approach = (mode == 1 && hud_nav_dist_m <= 200) ? ((hud_nav_dist_m + 12) / 25) : 99;
+        const int quant_fuel     = (hud_fuel_pct >= 0) ? ((hud_fuel_pct + 2) / 5) : 99;
+        uint64_t scene_sig = 1469598103934665603ULL;
+        auto mix = [&scene_sig](uint64_t v) { scene_sig = (scene_sig ^ v) * 1099511628211ULL; };
+        mix(static_cast<uint64_t>(mode));
+        mix(static_cast<uint64_t>(mode == 1 ? hud_nav_turn : 0));
+        mix(static_cast<uint64_t>(assist_on ? hud_assist_speed : 0));
+        mix(static_cast<uint64_t>(quant_approach));
+        mix(static_cast<uint64_t>(mode != 1 ? quant_fuel : 0));
+        mix(static_cast<uint64_t>(hud_canvas_w));
+        mix(static_cast<uint64_t>(hud_canvas_h));
+
+        const bool first_show    = !hud_panel_on;
+        const bool scene_changed = first_show || (scene_sig != hud_last_scene_sig);
+        const bool num_changed   = first_show || (dist_num != hud_last_dist_num);
+        const bool unit_changed  = first_show || (dist_unit != hud_last_dist_unit);
+        const bool road_changed  = first_show || (line2 != hud_last_street);
+
+        if (!scene_changed && !num_changed && !unit_changed && !road_changed) {
             pthread_mutex_unlock(&hud_mu);
             return;
         }
 
-        // Exact NBT-AAD F30/6WA drawing sequence (hud6wa_display.cpp pictureBatch, NO SetFillMode!):
-        // 1) Draw vector arrow into hidden buffer (5 or 6), swap visibility, clear old buffer.
-        if (turn_changed) {
+        if (scene_changed) {
             const uint16_t shown  = hud_visible_buf;
             const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
-            const hud6wa::Rect box = hud6wa::fit_glyph_box(hud_canvas_w, hud_canvas_h);
-            const auto polys = hud6wa::build_turn_polygons(kind, box);
+            const auto polys = hud6wa::build_6wa_scene(
+                nav_on, hud_nav_turn, hud_nav_dist_m, assist_on, hud_assist_speed,
+                hud_fuel_pct, hud_canvas_w, hud_canvas_h);
 
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), false);
-            enqueue_hud_call_locked(hud6wa::kFktSetFillColor,
-                                    hud6wa::pl_handle_u8(hidden, hud6wa::kHudFillColorFactory), false);
+            int cur_color = -1;
             for (size_t i = 0; i < polys.size(); ++i) {
+                if (static_cast<int>(polys[i].color) != cur_color) {
+                    cur_color = static_cast<int>(polys[i].color);
+                    enqueue_hud_call_locked(hud6wa::kFktSetFillColor,
+                                            hud6wa::pl_handle_u8(hidden, polys[i].color), false);
+                }
                 enqueue_hud_call_locked(hud6wa::kFktAddPolygon,
-                                        hud6wa::pl_add_polygon(hidden, static_cast<uint16_t>(i), polys[i]), false);
+                                        hud6wa::pl_add_polygon(hidden, static_cast<uint16_t>(i), polys[i].pts), false);
             }
             enqueue_hud_call_locked(hud6wa::kFktSwitchVisibility, hud6wa::pl_switch_visibility(shown, hidden), false);
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(shown), false);
             hud_visible_buf    = hidden;
-            hud_last_turn_kind = static_cast<int>(kind);
+            hud_last_scene_sig = scene_sig;
         }
 
-        // 2) F30/F35 panelBeforeText=true: turn panel frame (h=1) & text areas ON first,
-        //    then wait for replies (after_replies=true) before writing TextareaSetText!
         bool need_text_barrier = false;
         if (first_show) {
             enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, true), false);
@@ -1988,20 +2235,20 @@ struct BmwInputManager::Impl {
             enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleUnit, true), false);
             hud_panel_on      = true;
             need_text_barrier = true;
-            std::printf("[BMW-6WA] Cluster guidance ON (node=0x%04X, buf=%dx%d, turn=%d->kind=%d, %s %s, road='%s')\n",
-                        hud_host_addr, hud_canvas_w, hud_canvas_h, next_turn, static_cast<int>(kind),
-                        dist_num.c_str(), dist_unit.c_str(), road_name.c_str());
-        } else if (turn_changed) {
+            std::printf("[BMW-6WA] Cluster ON (mode=%d node=0x%04X buf=%dx%d '%s' %s %s fuel=%d%%)\n",
+                        mode, hud_host_addr, hud_canvas_w, hud_canvas_h, line2.c_str(),
+                        dist_num.c_str(), dist_unit.c_str(), hud_fuel_pct);
+        } else if (scene_changed) {
             enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, true), false);
             need_text_barrier = true;
         }
 
         if (road_changed) {
             enqueue_hud_call_locked(hud6wa::kFktTextareaSetText,
-                                    hud6wa::pl_set_text(hud6wa::kHandleStreet, road_name, hud_allow_unicode),
+                                    hud6wa::pl_set_text(hud6wa::kHandleStreet, line2, hud_allow_unicode, 24),
                                     need_text_barrier);
             need_text_barrier = false;
-            hud_last_street   = road_name;
+            hud_last_street   = line2;
         }
         if (num_changed) {
             enqueue_hud_call_locked(hud6wa::kFktTextareaSetText,
@@ -2012,12 +2259,80 @@ struct BmwInputManager::Impl {
         }
         if (unit_changed) {
             enqueue_hud_call_locked(hud6wa::kFktTextareaSetText,
-                                    hud6wa::pl_set_text(hud6wa::kHandleUnit, dist_unit, false, 4),
+                                    hud6wa::pl_set_text(hud6wa::kHandleUnit, dist_unit, false, 6),
                                     need_text_barrier);
             hud_last_dist_unit = dist_unit;
         }
+        need_drain = true;
         pthread_mutex_unlock(&hud_mu);
-        drain_hud_queue();
+        if (need_drain) drain_hud_queue();
+    }
+
+    void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m, const std::string& road_name) {
+        const uint64_t now = mono_ms();
+        pthread_mutex_lock(&hud_mu);
+        hud_nav_active = active;
+        if (active) {
+            hud_nav_turn   = next_turn;
+            hud_nav_dist_m = remain_dist_m;
+            hud_nav_road   = road_name;
+            hud_nav_ms     = now;
+        } else {
+            hud_nav_road.clear();
+            hud_nav_ms = 0;
+        }
+        pthread_mutex_unlock(&hud_mu);
+        refresh_cluster_display();
+    }
+
+    void update_cluster_assist(bool active, int32_t assistant_type, int32_t camera_speed, int32_t remain_dist_m) {
+        const uint64_t now = mono_ms();
+        pthread_mutex_lock(&hud_mu);
+        hud_assist_active = active;
+        if (active) {
+            hud_assist_type   = assistant_type;
+            hud_assist_speed  = camera_speed;
+            hud_assist_dist_m = remain_dist_m;
+            hud_assist_ms     = now;
+        } else {
+            hud_assist_speed  = 0;
+            hud_assist_dist_m = 0;
+            hud_assist_ms     = 0;
+        }
+        pthread_mutex_unlock(&hud_mu);
+        refresh_cluster_display();
+    }
+
+    void set_cluster_fuel(int fuel_pct, int range_km) {
+        pthread_mutex_lock(&hud_mu);
+        bool changed = (hud_fuel_pct != fuel_pct || hud_fuel_range_km != range_km);
+        hud_fuel_pct      = fuel_pct;
+        hud_fuel_range_km = range_km;
+        pthread_mutex_unlock(&hud_mu);
+        if (changed) {
+            std::printf("[BMW-6WA] Fuel updated: %d%% (range=%dkm)\n", fuel_pct, range_km);
+            refresh_cluster_display();
+        }
+    }
+
+    void set_cluster_streaming(bool streaming) {
+        pthread_mutex_lock(&hud_mu);
+        hud_streaming = streaming;
+        if (!streaming) {
+            hud_nav_active    = false;
+            hud_assist_active = false;
+            hud_nav_road.clear();
+        }
+        pthread_mutex_unlock(&hud_mu);
+        refresh_cluster_display();
+    }
+
+    void set_cluster_enabled(bool enabled) {
+        pthread_mutex_lock(&hud_mu);
+        hud_enabled = enabled;
+        pthread_mutex_unlock(&hud_mu);
+        std::printf("[BMW-6WA] 6WA display setting -> %s\n", enabled ? "ON" : "OFF");
+        refresh_cluster_display();
     }
 
     void clear_cluster_nav() {
@@ -2025,14 +2340,12 @@ struct BmwInputManager::Impl {
         pthread_mutex_lock(&hud_mu);
         if (hud_host_addr == 0 || !hud_panel_on || hud_factory_nav) {
             hud_panel_on       = false;
-            hud_last_turn_kind = -1;
+            hud_last_scene_sig = 0;
             hud_queue.clear();
             pthread_mutex_unlock(&hud_mu);
             return;
         }
-        // Drop any stale pending draw calls so cleanup goes out immediately
         hud_queue.clear();
-        // Exact NBT-AAD F30 panelBeforeText cleanup: clear buffers, hide texts, barrier, then frame OFF
         enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hud6wa::kHandleBufA), false);
         enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hud6wa::kHandleBufB), false);
         enqueue_hud_call_locked(hud6wa::kFktSwitchVisibility,
@@ -2043,7 +2356,7 @@ struct BmwInputManager::Impl {
         enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, false), true);
         hud_panel_on       = false;
         hud_visible_buf    = hud6wa::kHandleBufB;
-        hud_last_turn_kind = -1;
+        hud_last_scene_sig = 0;
         hud_last_dist_num.clear();
         hud_last_dist_unit.clear();
         hud_last_street.clear();
@@ -2055,23 +2368,31 @@ struct BmwInputManager::Impl {
 
     void check_hud_timeout_tick() {
         const uint64_t now = mono_ms();
-        bool should_clear = false;
+        bool need_refresh = false;
         bool has_pending  = false;
         pthread_mutex_lock(&hud_mu);
         if (hud_factory_nav && hud_factory_last_ms > 0 && (now - hud_factory_last_ms) > 8000ULL) {
             hud_factory_nav = false;
+            need_refresh    = true;
             std::printf("[BMW-6WA] Factory BMW navigation quiet >8s -> cluster available again\n");
         }
-        if (hud_panel_on && hud_last_update_ms > 0 && (now - hud_last_update_ms) > 45000ULL) {
-            should_clear = true;
+        if (hud_assist_active && hud_assist_ms > 0 && (now - hud_assist_ms) > 12000ULL) {
+            hud_assist_active = false;
+            hud_assist_speed  = 0;
+            hud_assist_dist_m = 0;
+            need_refresh      = true;
+        }
+        if (hud_nav_active && hud_nav_ms > 0 && (now - hud_nav_ms) > 45000ULL) {
+            hud_nav_active = false;
+            hud_nav_road.clear();
+            need_refresh   = true;
         }
         has_pending = (!hud_queue.empty() || !hud_in_flight.empty());
         pthread_mutex_unlock(&hud_mu);
-        if (has_pending) {
+        if (need_refresh) {
+            refresh_cluster_display();
+        } else if (has_pending) {
             drain_hud_queue();
-        }
-        if (should_clear) {
-            clear_cluster_nav();
         }
         // Auto-release RVC preemption 10s after leaving Reverse gear if car stays below 15 km/h
         if (rvc_yielded && !in_reverse_gear && rvc_left_rev_ms > 0 && (now - rvc_left_rev_ms) >= 10000ULL) {
@@ -2168,6 +2489,45 @@ void BmwInputManager::update_cluster_nav(bool active, int32_t next_turn, int32_t
                                          const std::string& road_name) {
     if (impl_ && impl_->running) {
         impl_->update_cluster_nav(active, next_turn, remain_dist_m, road_name);
+    }
+}
+
+void BmwInputManager::update_cluster_assist(bool active, int32_t assistant_type, int32_t camera_speed,
+                                            int32_t remain_dist_m) {
+    if (impl_ && impl_->running) {
+        impl_->update_cluster_assist(active, assistant_type, camera_speed, remain_dist_m);
+    }
+}
+
+void BmwInputManager::set_cluster_fuel(int fuel_pct, int range_km) {
+    if (impl_) {
+        impl_->set_cluster_fuel(fuel_pct, range_km);
+    }
+}
+
+void BmwInputManager::set_cluster_streaming(bool streaming) {
+    if (impl_) {
+        impl_->set_cluster_streaming(streaming);
+    }
+}
+
+void BmwInputManager::set_cluster_enabled(bool enabled) {
+    if (impl_) {
+        impl_->set_cluster_enabled(enabled);
+    }
+}
+
+void BmwInputManager::set_rvc_auto_yield_enabled(bool enabled) {
+    if (impl_) {
+        impl_->rvc_auto_yield_enabled = enabled;
+        std::printf("[BMW-RVC] Auto-yield setting -> %s\n", enabled ? "ON" : "OFF");
+    }
+}
+
+void BmwInputManager::set_car_sensor_feed_enabled(bool enabled) {
+    if (impl_) {
+        impl_->car_sensor_feed_enabled = enabled;
+        std::printf("[BMW-SENSOR] Car Speed+GPS feed setting -> %s\n", enabled ? "ON" : "OFF");
     }
 }
 

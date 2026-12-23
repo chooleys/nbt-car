@@ -29,14 +29,18 @@ ZH_CN = """100000=中文 (简体)
 14=打开 CarLife+
 15=开机自动启动
 16=关于
-17=NBT-CarLink v1.0.10: 宝马 ID6 原生 CarLife+ 无线全屏互联\\n支持上车自动无线连接（兼容 OPPO Car+ / vivo / 小米 / 荣耀 / 百度 CarLife+）\\n独立共存于原车 CarPlay 与 NBT-AAD，支持 6WA 半液晶仪表导航、自动退让倒车影像与全功能旋钮方控
+17=NBT-CarLink v1.1.0: 宝马 ID6 原生 CarLife+ 无线全屏互联\\n支持 6WA 仪表导航/巡航/油量/限速/车道显示、原车车速+GPS反哺、自动大灯日夜切换与倒车自动退让
 23=设置
-24=随车开机自动启动服务
+24=开机自动启动并全屏
 25=虚拟光标模式 (无触屏备用)
 26=使用 Wi-Fi Direct (wfd0)
 29=安装防火墙规则 (PF)
 30=检查防火墙规则 (PF)
 31=卸载防火墙规则 (PF)
+32=6WA 仪表盘导航显示
+33=倒车自动切换倒车影像
+34=原车车速+GPS反哺导航
+35=自动切换日/夜模式
 """
 
 EN_US = """100000=English (US)
@@ -49,14 +53,18 @@ EN_US = """100000=English (US)
 14=Open CarLife+
 15=Start automatically
 16=About
-17=NBT-CarLink v1.0.10: Native Wireless CarLife+ for BMW ID5/ID6\\nAutomatic hands-free connection for OPPO Car+, vivo, Xiaomi, Honor & CarLife+\\n6WA cluster TBT nav, automatic RVC/PDC yield, coexists cleanly with CarPlay & NBT-AAD
+17=NBT-CarLink v1.1.0: Native Wireless CarLife+ for BMW ID5/ID6\\n6WA cluster nav/cruise/fuel/speed-limit/lanes, car GPS+speed feed, auto day/night & RVC yield
 23=Settings
-24=Start automatically with car
+24=Auto start & fullscreen
 25=Virtual Cursor Mode
 26=Use Wi-Fi Direct (wfd0)
 29=Install PF Rules
 30=Check PF Rules
 31=Uninstall PF Rules
+32=6WA Cluster Navigation
+33=Auto Reverse Camera Yield
+34=Car Speed + GPS Nav Feed
+35=Auto Day/Night Mode
 """
 
 LOCALES = {
