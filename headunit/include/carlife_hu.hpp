@@ -54,6 +54,30 @@ struct CarlifeNavTurnInfo {
     int32_t     remain_dist_m; // Remaining distance to next turn (meters)
 };
 
+struct CarlifeNaviAssistInfo {
+    bool    active;            // true = camera/sign active, false = passed/ended
+    int32_t action;            // 1=START, 2=UPDATE, 3=END
+    int32_t assistant_type;    // 1=speed cam, 2=red-light, 3=interval speed, etc.
+    int32_t traffic_sign_type; // traffic sign code
+    int32_t total_dist_m;
+    int32_t remain_dist_m;     // meters to camera/sign
+    int32_t camera_speed;      // speed limit in km/h (e.g. 60, 80, 100, 120)
+};
+
+struct CarlifeCarGpsData {
+    int32_t  lat_e6;           // degrees * 1e6 (CarlifeCarGps field 3)
+    int32_t  lon_e6;           // degrees * 1e6 (CarlifeCarGps field 4)
+    int32_t  height_m;         // meters above sea level (field 5)
+    uint32_t speed_kmh;        // km/h (field 6)
+    uint32_t heading_deg;      // 0..359 CW from true north (field 7)
+    uint32_t year, month, day, hrs, min, sec;
+    uint32_t fix;              // 0=none, 1=2D/3D
+    uint32_t hdop_x10;
+    uint32_t vdop_x10;
+    uint32_t sats_used;
+    uint64_t timestamp_ms;
+};
+
 struct CarlifeHuCallbacks {
     std::function<void(SessionState, const std::string&)>     on_state_changed;
     std::function<void(uint32_t, uint32_t)>                   on_video_size_changed;
@@ -72,8 +96,11 @@ struct CarlifeHuCallbacks {
     // CarLife+ Voice Recognition (VR) HU roof microphone open/close request from phone
     std::function<void(bool open)>                            on_vr_mic_request;
 
-    // CarLife+ Turn-by-Turn Navigation Guidance (0x10020 CarlifeNaviNextTurnInfo / 0x1001e / 0x1001f)
+    // CarLife+ Turn-by-Turn Navigation Guidance (0x10030 CarlifeNaviNextTurnInfo)
     std::function<void(const CarlifeNavTurnInfo& info)>       on_nav_turn_info;
+
+    // CarLife+ Cruise / Navigation Speed-Camera & Speed-Limit Guidance (0x10047 CarlifeNaviAssitantGuideInfo)
+    std::function<void(const CarlifeNaviAssistInfo& info)>    on_navi_assist_info;
 };
 
 /**
@@ -116,6 +143,18 @@ public:
 
     // Stream 16kHz 16-bit mono PCM from BMW roof microphone over CL_CH_VR (0x58001 MSG_VR_DATA)
     bool send_vr_mic_pcm(const uint8_t* pcm_s16le, size_t byte_len);
+
+    // BMW Vehicle Telemetry -> CarLife+ Navigation feedback (CL_CH_DATA: 0x1800F / 0x18010 / 0x18029)
+    bool send_car_speed(int32_t speed_kmh, uint64_t timestamp_ms);
+    bool send_car_gps(const CarlifeCarGpsData& gps);
+    bool send_car_gear(int32_t carlife_gear); // 1=P, 2=R, 3=N, 4=D
+
+    // BMW Auto-Headlight Day/Night -> CarLife+ Theme Switch (CL_CH_CMD: 0x18078 CarlifeThemeChange)
+    bool send_day_night_mode(bool is_night);
+
+    // Live runtime setting toggles (hot-reloaded from carlink.ini)
+    void set_car_sensor_feed_enabled(bool enabled);
+    void set_auto_day_night_enabled(bool enabled);
 
     // Standalone self-test for RSA-2048 + AES-ECB crypto readiness
     static bool self_test_crypto(std::string* out_report);

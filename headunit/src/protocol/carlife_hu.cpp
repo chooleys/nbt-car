@@ -34,8 +34,12 @@ static const uint32_t kMsgHello            = 0x18001U;
 static const uint32_t kMsgReceiverInfo     = 0x18003U;
 static const uint32_t kMsgVideoEncoderInit = 0x18007U;
 static const uint32_t kMsgVideoAck         = 0x18009U;
+static const uint32_t kMsgCarVelocity      = 0x1800fU; // 98319: CarlifeCarSpeed (CL_CH_DATA)
+static const uint32_t kMsgCarGps           = 0x18010U; // 98320: CarlifeCarGps (CL_CH_DATA)
 static const uint32_t kMsgChannelInfo      = 0x18027U;
 static const uint32_t kMsgModuleControl    = 0x18028U;
+static const uint32_t kMsgCarGear          = 0x18029U; // 98345: CarlifeGearInfo (CL_CH_DATA)
+static const uint32_t kMsgCarDataSubDone   = 0x18032U; // 98354: MSG_CMD_CAR_DATA_SUBSCRIBE_DONE
 static const uint32_t kMsgDataSubscribe    = 0x18043U; // CarlifeSubscribeMobileCarLifeInfoList (HUD Nav + Media)
 static const uint32_t kMsgDataSubStart     = 0x18045U; // Start pushing subscribed HUD Nav + Media updates
 static const uint32_t kMsgDataSubStop      = 0x18046U;
@@ -44,12 +48,16 @@ static const uint32_t kMsgProofResult      = 0x1804aU;
 static const uint32_t kMsgCapability       = 0x18052U;
 static const uint32_t kMsgRsaKey           = 0x1806bU;
 static const uint32_t kMsgSeedAck          = 0x1806dU;
+static const uint32_t kMsgThemeChange      = 0x18078U; // 98424: CarlifeThemeChange {1: themeModes (0=Day, 1=Night)}
 
 static const uint32_t kRxVersion           = 0x10002U;
 static const uint32_t kRxMdInfo            = 0x10004U;
 static const uint32_t kRxVideoInitDone     = 0x10008U;
 static const uint32_t kRxMdModuleStatus    = 0x10026U;
 static const uint32_t kRxNaviNextTurn      = 0x10030U; // 65584: Official MSG_CMD_NAVI_NEXT_TURN_INFO (HUD TBT!)
+static const uint32_t kRxCarDataSub        = 0x10031U; // 65585: MSG_CMD_CAR_DATA_SUBSCRIBE (phone asks HU sensors)
+static const uint32_t kRxCarDataSubStart   = 0x10033U; // 65587: MSG_CMD_CAR_DATA_SUBSCRIBE_START
+static const uint32_t kRxCarDataSubStop    = 0x10034U; // 65588: MSG_CMD_CAR_DATA_SUBSCRIBE_STOP
 static const uint32_t kRxNaviInfo          = 0x1003bU; // 65595: MSG_CMD_NAVI_INFO
 static const uint32_t kRxDataSubDone       = 0x10044U; // 65604: MSG_CMD_CARLIFE_DATA_SUBSCRIBE_DONE
 static const uint32_t kRxNaviAssistant     = 0x10047U; // 65607: MSG_CMD_NAVI_ASSITANTGUIDE_INFO
@@ -630,6 +638,11 @@ struct CarlifeHuServer::Impl {
     bool                tts_first_logged;
     bool                data_subscribed;
     bool                nav_packet_seen;
+    volatile bool       sensor_feed_enabled;
+    volatile bool       auto_day_night_enabled;
+    int                 last_night_mode; // -1=unknown, 0=day, 1=night
+    uint32_t            gps_tx_logged;
+    uint32_t            speed_tx_logged;
     uint32_t            unclassified_cmd_logged;
     uint32_t            unclassified_data_logged;
     std::vector<uint8_t> aes_key;
@@ -667,6 +680,11 @@ struct CarlifeHuServer::Impl {
           tts_first_logged(false),
           data_subscribed(false),
           nav_packet_seen(false),
+          sensor_feed_enabled(c.car_gps_speed_feed != 0),
+          auto_day_night_enabled(c.auto_day_night != 0),
+          last_night_mode(-1),
+          gps_tx_logged(0),
+          speed_tx_logged(0),
           unclassified_cmd_logged(0),
           unclassified_data_logged(0),
           video_chunks(0),
@@ -851,6 +869,24 @@ struct CarlifeHuServer::Impl {
         return ok;
     }
 
+    bool send_data_encrypted(uint32_t msg_id, const std::vector<uint8_t>& body, bool* out_enc = nullptr) {
+        std::vector<uint8_t> wire = body;
+        bool enc = false;
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&crypto_mu);
+        if (cmd_encrypted && !aes_key.empty() && !body.empty()) {
+            std::vector<uint8_t> c;
+            if (aes_ecb_pkcs5_encrypt(aes_key, body.data(), body.size(), c)) {
+                wire.swap(c);
+                enc = true;
+            }
+        }
+        pthread_mutex_unlock(&crypto_mu);
+#endif
+        if (out_enc) *out_enc = enc;
+        return send_frame(CL_CH_DATA, msg_id, wire.data(), wire.size());
+    }
+
     // CarLife+ TOUCH channel (:9340/:19340) MUST be AES/ECB/PKCS5-encrypted when CONTENT_ENCRYPTION=1!
     // Sending plaintext causes OPPO Car+ (com.oplus.ocar) to silently discard 100% of touch & hard-key frames.
     bool send_touch_encrypted(uint32_t msg_id, const std::vector<uint8_t>& body, bool* out_enc = nullptr) {
@@ -992,15 +1028,136 @@ struct CarlifeHuServer::Impl {
         //   moduleID=0: Turn-by-Turn Navigation HUD (0x10030 CarlifeNaviNextTurnInfo)
         //   moduleID=1: Navi Assistant / Speed Camera (0x10047)
         //   moduleID=2: Media / Navi variant (0x10035/0x10036)
+        //   moduleID=8: Cruise / EDOG Speed Camera (0x10047 in cruise mode)
         std::vector<int> mods;
         mods.push_back(0);
         mods.push_back(1);
         mods.push_back(2);
+        mods.push_back(8);
         std::vector<uint8_t> payload = build_subscribe_list(mods);
-        send_cmd_reply(kMsgDataSubscribe, payload, "CARLIFE_DATA_SUBSCRIBE(0,1,2)");
+        send_cmd_reply(kMsgDataSubscribe, payload, "CARLIFE_DATA_SUBSCRIBE(0,1,2,8)");
         ::usleep(25000);
-        send_cmd_reply(kMsgDataSubStart, payload, "CARLIFE_DATA_SUBSCRIBE_START(0,1,2)");
-        std::printf("[CARLIFE-SUB] Requested HUD Nav(0) + Assist(1) + Media(2) subscription (%s)\n", why);
+        send_cmd_reply(kMsgDataSubStart, payload, "CARLIFE_DATA_SUBSCRIBE_START(0,1,2,8)");
+        std::printf("[CARLIFE-SUB] Requested HUD Nav(0)+Assist(1)+Media(2)+CruiseEDOG(8) (%s)\n", why);
+    }
+
+    void handle_car_data_subscribe_req(const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+        // Phone sends 0x10031 CarlifeVehicleInfoList: {1: cnt, 2: repeated {1: moduleID, 2: flag, 3: freq, 4: supportFlag}}
+        // Reply 0x18032 echoing requested moduleIDs with supportFlag=1 for GPS(0)/Velocity(1)/Gear(5) when enabled!
+        struct ReqMod { uint32_t mid; uint32_t flag; uint32_t freq; };
+        std::vector<ReqMod> mods;
+        size_t pos = 0;
+        while (pos < plain.size()) {
+            uint64_t tag = 0;
+            if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
+            uint32_t fn = static_cast<uint32_t>(tag >> 3);
+            uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
+            if (wt == 0) {
+                uint64_t v = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, v)) break;
+            } else if (wt == 2) {
+                uint64_t slen = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
+                if (fn == 2) {
+                    size_t j = pos, end = pos + static_cast<size_t>(slen);
+                    ReqMod rm = {0, 0, 1};
+                    bool got = false;
+                    while (j < end) {
+                        uint64_t t2 = 0, v2 = 0;
+                        if (!pb_read_varint(plain.data(), end, j, t2)) break;
+                        if ((t2 & 7ULL) != 0) break;
+                        if (!pb_read_varint(plain.data(), end, j, v2)) break;
+                        uint32_t f2 = static_cast<uint32_t>(t2 >> 3);
+                        if (f2 == 1) { rm.mid = static_cast<uint32_t>(v2); got = true; }
+                        else if (f2 == 2) rm.flag = static_cast<uint32_t>(v2);
+                        else if (f2 == 3) rm.freq = static_cast<uint32_t>(v2);
+                    }
+                    if (got) mods.push_back(rm);
+                }
+                pos += static_cast<size_t>(slen);
+            } else {
+                break;
+            }
+        }
+        // If phone sent empty query, advertise GPS(0), Velocity(1), Gear(5)
+        if (mods.empty()) {
+            mods.push_back({0, 1, 1});
+            mods.push_back({1, 1, 2});
+            mods.push_back({5, 1, 1});
+        }
+        const bool allow = sensor_feed_enabled;
+        std::vector<uint8_t> resp;
+        pb_u32(resp, 1, static_cast<uint32_t>(mods.size()));
+        std::string desc;
+        for (size_t i = 0; i < mods.size(); ++i) {
+            bool sup = allow && (mods[i].mid == 0U || mods[i].mid == 1U || mods[i].mid == 5U);
+            std::vector<uint8_t> item;
+            pb_u32(item, 1, mods[i].mid);
+            pb_u32(item, 2, mods[i].flag);
+            pb_u32(item, 3, mods[i].freq > 0 ? mods[i].freq : 1U);
+            pb_u32(item, 4, sup ? 1U : 0U);
+            pb_bytes(resp, 2, item.data(), item.size());
+            char b[24];
+            std::snprintf(b, sizeof(b), "%sm%u=%d", desc.empty() ? "" : " ", mods[i].mid, sup ? 1 : 0);
+            desc += b;
+        }
+        std::printf("[CARLIFE-SENSOR] 0x10031 phone sensor query -> 0x18032 DONE [%s]\n", desc.c_str());
+        send_cmd_reply(kMsgCarDataSubDone, resp, "CAR_DATA_SUBSCRIBE_DONE");
+    }
+
+    void parse_and_emit_navi_assist(uint32_t msg_id, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+        CarlifeNaviAssistInfo info;
+        info.active            = true;
+        info.action            = 0;
+        info.assistant_type    = 0;
+        info.traffic_sign_type = 0;
+        info.total_dist_m      = 0;
+        info.remain_dist_m     = 0;
+        info.camera_speed      = 0;
+
+        size_t pos = 0;
+        bool parsed_any = false;
+        while (pos < plain.size()) {
+            uint64_t tag = 0;
+            if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
+            uint32_t fn = static_cast<uint32_t>(tag >> 3);
+            uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
+            if (wt == 0) {
+                uint64_t val = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, val)) break;
+                parsed_any = true;
+                int32_t sv = static_cast<int32_t>(val);
+                if (fn == 1) info.action = sv;
+                else if (fn == 2) info.assistant_type = sv;
+                else if (fn == 3) info.traffic_sign_type = sv;
+                else if (fn == 4) info.total_dist_m = sv;
+                else if (fn == 5) info.remain_dist_m = sv;
+                else if (fn == 6) info.camera_speed = sv;
+            } else if (wt == 2) {
+                uint64_t slen = 0;
+                if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
+                pos += static_cast<size_t>(slen);
+            } else if (wt == 5) {
+                if (pos + 4 > plain.size()) break;
+                pos += 4;
+            } else if (wt == 1) {
+                if (pos + 8 > plain.size()) break;
+                pos += 8;
+            } else {
+                break;
+            }
+        }
+        if (info.action == 3 || (info.remain_dist_m <= 0 && info.camera_speed <= 0 && info.assistant_type <= 0)) {
+            info.active = false;
+        }
+        std::printf("[CARLIFE-ASSIST] 0x%x action=%d type=%d sign=%d speed=%dkm/h remain=%dm/%dm active=%d\n",
+                    msg_id, info.action, info.assistant_type, info.traffic_sign_type,
+                    info.camera_speed, info.remain_dist_m, info.total_dist_m, info.active ? 1 : 0);
+        if (parsed_any && cbs.on_navi_assist_info) {
+            cbs.on_navi_assist_info(info);
+        }
     }
 
     void parse_and_emit_nav_turn(uint32_t msg_id, const std::vector<uint8_t>& body) {
@@ -1113,11 +1270,28 @@ struct CarlifeHuServer::Impl {
         case 0x10018U:
         case 0x1001bU:
         case 0x10022U:
-        case 0x10031U:
         case 0x10035U:
         case 0x10036U:
             // Informational / media progress notifications; no reply needed
             break;
+
+        case kRxCarDataSub:
+            handle_car_data_subscribe_req(body);
+            break;
+
+        case kRxCarDataSubStart: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-SENSOR] 0x10033 CAR_DATA_SUBSCRIBE_START pb=%s\n",
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
+            break;
+        }
+
+        case kRxCarDataSubStop: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-SENSOR] 0x10034 CAR_DATA_SUBSCRIBE_STOP pb=%s\n",
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
+            break;
+        }
 
         case kRxFeatureConfigReq: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
@@ -1214,13 +1388,9 @@ struct CarlifeHuServer::Impl {
             break;
         }
 
-        case kRxNaviAssistant: {
-            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
-            std::printf("[CARLIFE-NAV] 0x10047 NAVI_ASSISTANT (%uB) pb=%s\n",
-                        static_cast<unsigned>(plain.size()),
-                        pb_debug_dump(plain.data(), plain.size()).c_str());
+        case kRxNaviAssistant:
+            parse_and_emit_navi_assist(msg_id, body);
             break;
-        }
 
         case kRxMdModuleStatus: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
@@ -1473,6 +1643,11 @@ struct CarlifeHuServer::Impl {
             if (!data_subscribed) {
                 data_subscribed = true;
                 send_data_subscribe_handshake("post-VIDEO_ACK");
+            }
+            if (auto_day_night_enabled && last_night_mode >= 0) {
+                std::vector<uint8_t> tm;
+                pb_u32(tm, 1, static_cast<uint32_t>(last_night_mode));
+                send_cmd_reply(kMsgThemeChange, tm, last_night_mode ? "THEME_NIGHT(initial)" : "THEME_DAY(initial)");
             }
             break;
         }
@@ -1799,6 +1974,8 @@ struct CarlifeHuServer::Impl {
         tts_first_logged   = false;
         data_subscribed    = false;
         nav_packet_seen    = false;
+        gps_tx_logged      = 0;
+        speed_tx_logged    = 0;
         unclassified_cmd_logged  = 0;
         unclassified_data_logged = 0;
         aes_key.clear();
@@ -2224,6 +2401,84 @@ bool CarlifeHuServer::send_vr_mic_pcm(const uint8_t* pcm_s16le, size_t byte_len)
     }
 #endif
     return impl_->send_frame(CL_CH_VR, kMsgVrMicData, wire_ptr, wire_len);
+}
+
+bool CarlifeHuServer::send_car_speed(int32_t speed_kmh, uint64_t timestamp_ms) {
+    if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
+    if (impl_->sock_fds[CL_CH_DATA] < 0) return false;
+    if (speed_kmh < 0) speed_kmh = 0;
+    std::vector<uint8_t> body;
+    pb_u32(body, 1, static_cast<uint64_t>(speed_kmh));
+    pb_u32(body, 2, timestamp_ms);
+    bool enc = false;
+    bool ok = impl_->send_data_encrypted(kMsgCarVelocity, body, &enc);
+    if (impl_->speed_tx_logged < 5U || (impl_->speed_tx_logged % 120U) == 0U) {
+        std::printf("[CARLIFE-SENSOR] TX 0x1800f Speed=%dkm/h (%s) -> %s\n",
+                    speed_kmh, enc ? "AES" : "plain", ok ? "OK" : "FAIL");
+    }
+    ++impl_->speed_tx_logged;
+    return ok;
+}
+
+bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
+    if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
+    if (impl_->sock_fds[CL_CH_DATA] < 0) return false;
+    std::vector<uint8_t> body;
+    pb_u32(body, 1, 1U); // antennaState = OK
+    pb_u32(body, 2, 3U); // signalQuality = good
+    pb_u32(body, 3, static_cast<uint64_t>(static_cast<uint32_t>(gps.lat_e6)));
+    pb_u32(body, 4, static_cast<uint64_t>(static_cast<uint32_t>(gps.lon_e6)));
+    pb_u32(body, 5, static_cast<uint64_t>(static_cast<uint32_t>(gps.height_m)));
+    pb_u32(body, 6, gps.speed_kmh);
+    pb_u32(body, 7, gps.heading_deg % 360U);
+    if (gps.year >= 2000U) {
+        pb_u32(body, 8,  gps.year);
+        pb_u32(body, 9,  gps.month);
+        pb_u32(body, 10, gps.day);
+        pb_u32(body, 11, gps.hrs);
+        pb_u32(body, 12, gps.min);
+        pb_u32(body, 13, gps.sec);
+    }
+    pb_u32(body, 14, gps.fix > 0U ? gps.fix : 1U);
+    if (gps.hdop_x10 > 0U) pb_u32(body, 15, gps.hdop_x10);
+    if (gps.vdop_x10 > 0U) pb_u32(body, 17, gps.vdop_x10);
+    if (gps.sats_used > 0U) pb_u32(body, 18, gps.sats_used);
+    pb_u32(body, 25, gps.timestamp_ms);
+    bool enc = false;
+    bool ok = impl_->send_data_encrypted(kMsgCarGps, body, &enc);
+    if (impl_->gps_tx_logged < 5U || (impl_->gps_tx_logged % 60U) == 0U) {
+        std::printf("[CARLIFE-SENSOR] TX 0x18010 GPS=(%.6f,%.6f) alt=%dm spd=%ukm/h hdg=%u sats=%u (%s) -> %s\n",
+                    gps.lat_e6 / 1000000.0, gps.lon_e6 / 1000000.0, gps.height_m,
+                    gps.speed_kmh, gps.heading_deg, gps.sats_used,
+                    enc ? "AES" : "plain", ok ? "OK" : "FAIL");
+    }
+    ++impl_->gps_tx_logged;
+    return ok;
+}
+
+bool CarlifeHuServer::send_car_gear(int32_t carlife_gear) {
+    if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
+    if (impl_->sock_fds[CL_CH_DATA] < 0) return false;
+    std::vector<uint8_t> body;
+    pb_u32(body, 1, static_cast<uint64_t>(carlife_gear));
+    bool enc = false;
+    return impl_->send_data_encrypted(kMsgCarGear, body, &enc);
+}
+
+bool CarlifeHuServer::send_day_night_mode(bool is_night) {
+    impl_->last_night_mode = is_night ? 1 : 0;
+    if (!impl_->session_active || !impl_->handshake_done || !impl_->auto_day_night_enabled) return false;
+    std::vector<uint8_t> tm;
+    pb_u32(tm, 1, is_night ? 1U : 0U);
+    return impl_->send_cmd_reply(kMsgThemeChange, tm, is_night ? "THEME_NIGHT(0x18078)" : "THEME_DAY(0x18078)");
+}
+
+void CarlifeHuServer::set_car_sensor_feed_enabled(bool enabled) {
+    impl_->sensor_feed_enabled = enabled;
+}
+
+void CarlifeHuServer::set_auto_day_night_enabled(bool enabled) {
+    impl_->auto_day_night_enabled = enabled;
 }
 
 bool CarlifeHuServer::self_test_crypto(std::string* out_report) {

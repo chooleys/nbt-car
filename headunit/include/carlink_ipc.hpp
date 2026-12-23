@@ -13,6 +13,8 @@ static const char* kPidFilePath     = "/var/opt/carlink/nbt-carlinkd.pid";
 // Flat RAM state/log files in QNX /dev/shmem (QNX /dev/shmem forbids subdirectories)
 static const char* kShmemStateFile  = "/dev/shmem/nbt-carlink-state";
 static const char* kShmemLogFile    = "/dev/shmem/nbt-carlink.log";
+static const char* kShmemDayNight   = "/dev/shmem/nbt-carlink-daynight";
+static const char* kShmemFuel       = "/dev/shmem/nbt-carlink-fuel";
 
 // HMI <-> Daemon IPC opcodes (binary fixed header + payload over AF_UNIX)
 enum IpcOpcode : uint16_t {
@@ -32,6 +34,11 @@ enum IpcOpcode : uint16_t {
 
     // Daemon -> HMI status push
     IPC_STATUS_UPDATE      = 0x0301, // arg0: SessionState, payload: device name / 6-digit PIN
+
+    // HMI -> Daemon live settings & BMW CDS vehicle telemetry push
+    IPC_SETTINGS_RELOAD    = 0x0401, // User toggled an option in ID6 Settings -> hot-reload carlink.ini
+    IPC_CAR_DAYNIGHT       = 0x0402, // arg0: 1=day, 2=night (BMW CDS vehicle.dayNightChangeOver)
+    IPC_CAR_FUEL           = 0x0403, // arg0: fuel_pct (0..100), arg1: range_km (or -1)
 };
 
 enum KeyCode : int32_t {
@@ -78,9 +85,16 @@ struct DaemonConfig {
     uint32_t height;           // 0 = auto-detect from QNX Screen (e.g. 480 for F30 8.8")
     uint32_t fps;              // Default 30
     uint32_t dpi;              // Default 160
-    int      knob_mode;        // 0 = focus/key events, 1 = virtual cursor fallback
-    int      audio_backend;    // 0 = BT A2DP passthrough, 1 = QNX ALSA/PCM mixer
-    int      log_level;        // 0 = ERROR, 1 = WARN, 2 = INFO, 3 = DEBUG
+    int      knob_mode;             // 0 = focus/key events, 1 = virtual cursor fallback
+    int      audio_backend;         // 0 = BT A2DP passthrough, 1 = QNX ALSA/PCM mixer
+    int      log_level;             // 0 = ERROR, 1 = WARN, 2 = INFO, 3 = DEBUG
+    // Live user-toggleable features (persisted in carlink.ini & ID6 Settings menu)
+    int      hud_6wa_enable;        // 1 = Show nav/cruise/fuel/speed-limit/lanes on 6WA cluster
+    int      rvc_auto_yield;        // 1 = Auto-yield CarLife+ on Reverse gear for RVC/PDC
+    int      car_gps_speed_feed;    // 1 = Feed BMW MOST speed + shark-fin GPS to CarLife+ nav
+    int      auto_start_fullscreen; // 1 = Auto-start daemon & auto-present fullscreen on connect
+    int      auto_day_night;        // 1 = Auto-switch CarLife+ & 6WA day/night via headlight sensor
+    int      fuel_tank_liters;      // Tank capacity in liters for CDS sensors.fuel -> % (F30/F35 = 60L)
 };
 
 bool load_config(const char* path, DaemonConfig* out_cfg);
