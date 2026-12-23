@@ -11,8 +11,12 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#ifdef __QNX_NBT_EVO__
+#include <sys/sockio.h>
+#endif
 #include <unistd.h>
 
 #ifdef CARLINK_USE_MBEDTLS
@@ -69,6 +73,7 @@ static const uint32_t kRxEncryptedSeed     = 0x1006cU;
 static const uint32_t kRxMdEncryptReady    = 0x1006eU;
 
 static const uint32_t kMsgVideoChunk       = 0x20001U;
+static const uint32_t kMsgVideoHeartbeat   = 0x20002U; // Official CarLife VIDEO heartbeat (forces TCP ACK check!)
 static const uint32_t kMsgMediaInit        = 0x30001U;
 static const uint32_t kMsgMediaStop        = 0x30002U;
 static const uint32_t kMsgMediaPause       = 0x30003U;
@@ -356,16 +361,51 @@ int create_listen_socket(uint16_t port) {
     return fd;
 }
 
+uint64_t carlife_mono_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+int query_socket_unacked_bytes(int fd) {
+    if (fd < 0) return -1;
+#ifdef FIONWRITE
+    int outq = 0;
+    if (::ioctl(fd, FIONWRITE, &outq) == 0) return outq;
+#elif defined(TIOCOUTQ)
+    int outq = 0;
+    if (::ioctl(fd, TIOCOUTQ, &outq) == 0) return outq;
+#endif
+    return -1;
+}
+
 void tune_stream_socket(int fd, int ch) {
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPALIVE
+    int keep_sec = 3; // QNX io-pkt: 3s keepalive instead of default 2 hours!
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keep_sec, sizeof(keep_sec));
+#endif
+#ifdef TCP_KEEPIDLE
+    int idle_s = 3;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle_s, sizeof(idle_s));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl_s = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl_s, sizeof(intvl_s));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
     int rcvbuf = (ch == CL_CH_VIDEO) ? (2 * 1024 * 1024) : (256 * 1024);
     ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     struct timeval tv;
-    tv.tv_sec  = 3;
+    tv.tv_sec  = 2;
     tv.tv_usec = 0;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 int connect_with_timeout(const std::string& ip, uint16_t port, int timeout_ms) {
@@ -616,6 +656,8 @@ struct CarlifeHuServer::Impl {
     volatile bool       running;
     volatile bool       session_active;
     volatile bool       handshake_done;
+    volatile uint64_t   last_rx_ms;
+    volatile uint64_t   session_start_ms;
     int                 listen_fds[CL_CH_COUNT];
     int                 sock_fds[CL_CH_COUNT];
     int                 beacon_tcp_fd;
@@ -667,6 +709,8 @@ struct CarlifeHuServer::Impl {
           running(false),
           session_active(false),
           handshake_done(false),
+          last_rx_ms(0),
+          session_start_ms(0),
           main_thread_started(false),
           rsa_thread_started(false),
           beacon_tcp_fd(-1),
@@ -778,6 +822,7 @@ struct CarlifeHuServer::Impl {
     }
 
     void close_session_sockets() {
+        pthread_mutex_lock(&tx_mu);
         for (int i = 0; i < CL_CH_COUNT; ++i) {
             if (sock_fds[i] >= 0) {
                 ::shutdown(sock_fds[i], SHUT_RDWR);
@@ -785,6 +830,7 @@ struct CarlifeHuServer::Impl {
                 sock_fds[i] = -1;
             }
         }
+        pthread_mutex_unlock(&tx_mu);
     }
 
     void stop_all() {
@@ -845,6 +891,11 @@ struct CarlifeHuServer::Impl {
         }
         bool ok = send_all_fd(fd, pkt.data(), pkt.size());
         pthread_mutex_unlock(&tx_mu);
+        if (!ok && session_active && (ch == CL_CH_CMD || ch == CL_CH_VIDEO || ch == CL_CH_TOUCH)) {
+            std::printf("[CARLIFE] TX failed on %s (errno=%d) -> tearing down dead session\n",
+                        ch_name(ch), errno);
+            session_active = false;
+        }
         return ok;
     }
 
@@ -1939,6 +1990,7 @@ struct CarlifeHuServer::Impl {
             if (blen > 0 && !recv_exact_fd(fd, body.data(), blen, &self->session_active)) {
                 break;
             }
+            self->last_rx_ms = carlife_mono_ms();
 
             if (ch == CL_CH_CMD) {
                 self->handle_cmd_frame(msg_id, body);
@@ -1985,6 +2037,8 @@ struct CarlifeHuServer::Impl {
         touch_moves_logged = 0;
         stream_w           = panel_w;
         stream_h           = panel_h;
+        session_start_ms   = carlife_mono_ms();
+        last_rx_ms         = session_start_ms;
         session_active     = true;
 
         std::printf("[CARLIFE] === Session started (%s) ===\n", mode_label);
@@ -2014,9 +2068,116 @@ struct CarlifeHuServer::Impl {
         pb_u32(hello, 2, 0);
         send_cmd_reply(kMsgHello, hello, "HELLO_v4");
 
-        // Wait until CMD/VIDEO drops or daemon stops
+        // Active dead-peer watchdog + instant incoming-reconnect preemption loop!
+        // Prevents half-open Wi-Fi drops from freezing surface 1283 or blocking future reconnects.
+        uint64_t last_probe_ms = session_start_ms;
+        int      unacked_strikes = 0;
+
         while (running && session_active) {
-            ::usleep(200000);
+            // Keep :17239 readiness beacon alive AND immediately preempt stale session if a new phone connects!
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            int max_fd = -1;
+            if (beacon_tcp_fd >= 0) {
+                FD_SET(beacon_tcp_fd, &rfds);
+                if (beacon_tcp_fd > max_fd) max_fd = beacon_tcp_fd;
+            }
+            if (beacon_udp_fd >= 0) {
+                FD_SET(beacon_udp_fd, &rfds);
+                if (beacon_udp_fd > max_fd) max_fd = beacon_udp_fd;
+            }
+            if (listen_fds[CL_CH_CMD] >= 0) {
+                FD_SET(listen_fds[CL_CH_CMD], &rfds);
+                if (listen_fds[CL_CH_CMD] > max_fd) max_fd = listen_fds[CL_CH_CMD];
+            }
+
+            struct timeval tv;
+            tv.tv_sec  = 0;
+            tv.tv_usec = 200000;
+            int sr = (max_fd >= 0) ? ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv) : 0;
+            if (sr > 0) {
+                if (beacon_tcp_fd >= 0 && FD_ISSET(beacon_tcp_fd, &rfds)) {
+                    struct sockaddr_in peer;
+                    socklen_t plen = sizeof(peer);
+                    int bfd = ::accept(beacon_tcp_fd, reinterpret_cast<struct sockaddr*>(&peer), &plen);
+                    if (bfd >= 0) {
+                        static const char kReady[] = "NBTCARLIFE_READY v1.1.3\n";
+                        ::send(bfd, kReady, sizeof(kReady) - 1, 0);
+                        ::close(bfd);
+                    }
+                }
+                if (beacon_udp_fd >= 0 && FD_ISSET(beacon_udp_fd, &rfds)) {
+                    char ubuf[128];
+                    struct sockaddr_in peer;
+                    socklen_t plen = sizeof(peer);
+                    ssize_t un = ::recvfrom(beacon_udp_fd, ubuf, sizeof(ubuf), 0,
+                                            reinterpret_cast<struct sockaddr*>(&peer), &plen);
+                    if (un > 0) {
+                        static const char kReady[] = "NBTCARLIFE_READY v1.1.3\n";
+                        ::sendto(beacon_udp_fd, kReady, sizeof(kReady) - 1, 0,
+                                 reinterpret_cast<const struct sockaddr*>(&peer), plen);
+                    }
+                }
+                if (listen_fds[CL_CH_CMD] >= 0 && FD_ISSET(listen_fds[CL_CH_CMD], &rfds)) {
+                    // Fresh phone connection arrived on :17240 -> immediately preempt old session!
+                    std::printf("[CARLIFE] New incoming connection on :17240 -> preempting previous session immediately!\n");
+                    session_active = false;
+                    break;
+                }
+            } else if (max_fd < 0) {
+                ::usleep(200000);
+            }
+
+            if (!session_active || !running) break;
+
+            const uint64_t now = carlife_mono_ms();
+            // 1) Handshake stuck > 12s -> abort so screen never freezes on half-connected session
+            if (!handshake_done && (now - session_start_ms) >= 12000ULL) {
+                std::printf("[CARLIFE] Handshake timeout (>12s) -> tearing down stale session\n");
+                session_active = false;
+                break;
+            }
+
+            // 2) Active TCP-ACK liveness watchdog during silence (>= 2.5s without RX on any channel):
+            //    Sends harmless 12B CarLife VIDEO heartbeat (0x20002) every 2s and checks QNX FIONWRITE.
+            //    - Alive phone (even static screen): Android TCP ACKs in ~10ms -> FIONWRITE == 0 (zero false drops!)
+            //    - Dead/dropped Wi-Fi peer: no TCP ACK -> FIONWRITE stays > 0 -> clean drop in ~4-5s!
+            if (handshake_done && (now - last_rx_ms) >= 2500ULL) {
+                if ((now - last_probe_ms) >= 2000ULL) {
+                    last_probe_ms = now;
+                    int vfd = sock_fds[CL_CH_VIDEO];
+                    int cfd = sock_fds[CL_CH_CMD];
+                    int so_err = 0;
+                    socklen_t slen = sizeof(so_err);
+                    if ((vfd >= 0 && ::getsockopt(vfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err != 0) ||
+                        (cfd >= 0 && ::getsockopt(cfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err != 0)) {
+                        std::printf("[CARLIFE] Socket error detected (SO_ERROR=%d) -> peer disconnected!\n", so_err);
+                        session_active = false;
+                        break;
+                    }
+                    int unacked = query_socket_unacked_bytes(vfd >= 0 ? vfd : cfd);
+                    if (unacked > 0) {
+                        ++unacked_strikes;
+                        std::printf("[CARLIFE] Watchdog: peer silent %llums, unacked=%dB (strike %d/2)\n",
+                                    static_cast<unsigned long long>(now - last_rx_ms), unacked, unacked_strikes);
+                        if (unacked_strikes >= 2) {
+                            std::printf("[CARLIFE] Peer TCP unreachable (unacked=%dB) -> auto-disconnecting & returning to BMW ID6!\n",
+                                        unacked);
+                            session_active = false;
+                            break;
+                        }
+                    } else {
+                        unacked_strikes = 0;
+                    }
+                    if (!send_frame(CL_CH_VIDEO, kMsgVideoHeartbeat, nullptr, 0)) {
+                        std::printf("[CARLIFE] Watchdog heartbeat TX failed -> peer disconnected!\n");
+                        session_active = false;
+                        break;
+                    }
+                }
+            } else {
+                unacked_strikes = 0;
+            }
         }
 
         session_active = false;
