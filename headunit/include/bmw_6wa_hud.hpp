@@ -51,7 +51,8 @@ enum HudHandle : uint16_t {
 };
 
 static const uint8_t kHudFillColorFactory = 4U; // White by day / orange by night on F30/F35 6WA
-static const uint8_t kHudFillColorDim     = 3U; // Dim orange/grey secondary swatch on F30/F35 6WA
+static const uint8_t kHudFillColorOrange  = 5U; // Bright BMW orange in both day & night (verified F30 6WA swatch)
+static const uint8_t kHudFillColorWhite   = 7U; // Bright crisp white in both day & night (verified F30 6WA swatch)
 static const uint8_t kHudPolyFilled       = 3U;
 
 struct Point {
@@ -361,161 +362,230 @@ inline void append_vector_number(int value, int cx, int y0, int digit_h, uint8_t
     }
 }
 
-// Draw circular Speed-Limit Sign (outer dim ring + centered bright vector number e.g. 60 / 80 / 120)
+// Draw circular Speed-Limit Sign (bright orange outer ring + crisp bright white vector number e.g. 60 / 80 / 120)
 inline void append_speed_limit_sign(int speed_kmh, int cx, int cy, int radius,
                                     std::vector<ColoredPoly>& out) {
     if (radius < 12) return;
-    int ring_t = (radius >= 24) ? 4 : 3;
+    int ring_t = (radius >= 28) ? 5 : ((radius >= 20) ? 4 : 3);
     int r0 = radius - ring_t;
-    ColoredPoly top_arc = {kHudFillColorDim, make_band(cx, cy, r0, radius, -90, 90, 10)};
-    ColoredPoly bot_arc = {kHudFillColorDim, make_band(cx, cy, r0, radius, 90, 270, 10)};
+    ColoredPoly top_arc = {kHudFillColorOrange, make_band(cx, cy, r0, radius, -90, 90, 10)};
+    ColoredPoly bot_arc = {kHudFillColorOrange, make_band(cx, cy, r0, radius, 90, 270, 10)};
     out.push_back(top_arc);
     out.push_back(bot_arc);
     if (speed_kmh > 0) {
-        int dh = (speed_kmh >= 100) ? ((radius * 82) / 100) : ((radius * 105) / 100);
+        int dh = (speed_kmh >= 100) ? ((radius * 84) / 100) : ((radius * 108) / 100);
         if (dh < 10) dh = 10;
-        append_vector_number(speed_kmh, cx, cy - dh / 2, dh, kHudFillColorFactory, out);
+        append_vector_number(speed_kmh, cx, cy - dh / 2, dh, kHudFillColorWhite, out);
     }
 }
 
-// Compact lane-guidance descriptor (up to 4 lanes along bottom strip of 6WA canvas)
+// 6-lane guidance descriptor along the lower half of the 6WA canvas
 struct LaneStrip {
-    int count;          // 0..4
-    int deg[4];         // arrow angle: -45=slight-L, 0=straight, 45=slight-R, -90=L, 90=R
-    bool highlight[4];  // true = recommended lane (color 4), false = dim lane (color 3)
+    int count;          // 0 or 6
+    int deg[6];         // -180=U-turn, -90=left, -28=slight-L, 0=straight, 28=slight-R, 90=right
+    bool highlight[6];  // true = recommended lane (bright white 7 + bar), false = other lane (bright orange 5)
 };
 
-// Derive clean lane strip from CarLife+ nextTurn codes (11..22 lane/fork guidance, plus turns)
+// Derive a clear 6-lane guidance strip for all active navigation maneuvers (except Arrive)
 inline LaneStrip derive_lanes_from_turn(int32_t next_turn) {
     LaneStrip ls;
     ls.count = 0;
-    for (int i = 0; i < 4; ++i) { ls.deg[i] = 0; ls.highlight[i] = false; }
+    for (int i = 0; i < 6; ++i) { ls.deg[i] = 0; ls.highlight[i] = false; }
+    if (next_turn == 24) return ls; // Arrive -> full arrival flag, no lane strip
+
+    ls.count = 6;
     switch (next_turn) {
         case 11: // 靠左行驶
         case 13: // 靠左进入主路
         case 18: // 靠左驶入辅路
         case 20: // 走左侧分叉
         case 81: // 左前方分支
-            ls.count = 3;
-            ls.deg[0] = -35; ls.highlight[0] = true;
-            ls.deg[1] = 0;   ls.highlight[1] = false;
+        case 8:  // 左前方转弯
+            ls.deg[0] = -28; ls.highlight[0] = true;
+            ls.deg[1] = -28; ls.highlight[1] = true;
             ls.deg[2] = 0;   ls.highlight[2] = false;
+            ls.deg[3] = 0;   ls.highlight[3] = false;
+            ls.deg[4] = 0;   ls.highlight[4] = false;
+            ls.deg[5] = 0;   ls.highlight[5] = false;
             break;
         case 14: // 左分叉直行
-            ls.count = 3;
             ls.deg[0] = 0;   ls.highlight[0] = true;
-            ls.deg[1] = 0;   ls.highlight[1] = false;
-            ls.deg[2] = 35;  ls.highlight[2] = false;
+            ls.deg[1] = 0;   ls.highlight[1] = true;
+            ls.deg[2] = 0;   ls.highlight[2] = true;
+            ls.deg[3] = 28;  ls.highlight[3] = false;
+            ls.deg[4] = 28;  ls.highlight[4] = false;
+            ls.deg[5] = 28;  ls.highlight[5] = false;
             break;
         case 12: // 靠右行驶
         case 15: // 靠右进入主路
         case 19: // 靠右驶入辅路
         case 21: // 走右侧分叉
         case 80: // 右前方分支
-            ls.count = 3;
+        case 2:  // 右前方转弯
             ls.deg[0] = 0;   ls.highlight[0] = false;
             ls.deg[1] = 0;   ls.highlight[1] = false;
-            ls.deg[2] = 35;  ls.highlight[2] = true;
+            ls.deg[2] = 0;   ls.highlight[2] = false;
+            ls.deg[3] = 0;   ls.highlight[3] = false;
+            ls.deg[4] = 28;  ls.highlight[4] = true;
+            ls.deg[5] = 28;  ls.highlight[5] = true;
             break;
         case 16: // 右分叉直行
-            ls.count = 3;
-            ls.deg[0] = -35; ls.highlight[0] = false;
-            ls.deg[1] = 0;   ls.highlight[1] = false;
-            ls.deg[2] = 0;   ls.highlight[2] = true;
+            ls.deg[0] = -28; ls.highlight[0] = false;
+            ls.deg[1] = -28; ls.highlight[1] = false;
+            ls.deg[2] = -28; ls.highlight[2] = false;
+            ls.deg[3] = 0;   ls.highlight[3] = true;
+            ls.deg[4] = 0;   ls.highlight[4] = true;
+            ls.deg[5] = 0;   ls.highlight[5] = true;
             break;
         case 17: // 分叉路走中间
         case 22: // 走中间分叉
-            ls.count = 3;
-            ls.deg[0] = -35; ls.highlight[0] = false;
+        case 9:  // 进入环岛
+        case 10: // 出环岛
+            ls.deg[0] = -28; ls.highlight[0] = false;
+            ls.deg[1] = -28; ls.highlight[1] = false;
+            ls.deg[2] = 0;   ls.highlight[2] = true;
+            ls.deg[3] = 0;   ls.highlight[3] = true;
+            ls.deg[4] = 28;  ls.highlight[4] = false;
+            ls.deg[5] = 28;  ls.highlight[5] = false;
+            break;
+        case 3:  // 右转
+        case 4:  // 右后转
+            ls.deg[0] = -90; ls.highlight[0] = false;
+            ls.deg[1] = 0;   ls.highlight[1] = false;
+            ls.deg[2] = 0;   ls.highlight[2] = false;
+            ls.deg[3] = 0;   ls.highlight[3] = false;
+            ls.deg[4] = 90;  ls.highlight[4] = true;
+            ls.deg[5] = 90;  ls.highlight[5] = true;
+            break;
+        case 7:  // 左转
+        case 6:  // 左后转
+            ls.deg[0] = -90; ls.highlight[0] = true;
+            ls.deg[1] = -90; ls.highlight[1] = true;
+            ls.deg[2] = 0;   ls.highlight[2] = false;
+            ls.deg[3] = 0;   ls.highlight[3] = false;
+            ls.deg[4] = 0;   ls.highlight[4] = false;
+            ls.deg[5] = 90;  ls.highlight[5] = false;
+            break;
+        case 5:  // 掉头
+            ls.deg[0] = -180; ls.highlight[0] = true;
+            ls.deg[1] = -90;  ls.highlight[1] = false;
+            ls.deg[2] = 0;    ls.highlight[2] = false;
+            ls.deg[3] = 0;    ls.highlight[3] = false;
+            ls.deg[4] = 0;    ls.highlight[4] = false;
+            ls.deg[5] = 90;   ls.highlight[5] = false;
+            break;
+        default: // 直行: 最左左转(橙), 中间4车道直行(亮白), 最右右转(橙)
+            ls.deg[0] = -90; ls.highlight[0] = false;
             ls.deg[1] = 0;   ls.highlight[1] = true;
-            ls.deg[2] = 35;  ls.highlight[2] = false;
-            break;
-        case 3:  // 右转 -> highlight rightmost lane
-        case 4:
-            ls.count = 3;
-            ls.deg[0] = 0;   ls.highlight[0] = false;
-            ls.deg[1] = 0;   ls.highlight[1] = false;
-            ls.deg[2] = 90;  ls.highlight[2] = true;
-            break;
-        case 7:  // 左转 -> highlight leftmost lane
-        case 6:
-            ls.count = 3;
-            ls.deg[0] = -90; ls.highlight[0] = true;
-            ls.deg[1] = 0;   ls.highlight[1] = false;
-            ls.deg[2] = 0;   ls.highlight[2] = false;
-            break;
-        case 5:  // 掉头 -> leftmost lane
-            ls.count = 3;
-            ls.deg[0] = -90; ls.highlight[0] = true;
-            ls.deg[1] = 0;   ls.highlight[1] = false;
-            ls.deg[2] = 0;   ls.highlight[2] = false;
-            break;
-        default:
+            ls.deg[2] = 0;   ls.highlight[2] = true;
+            ls.deg[3] = 0;   ls.highlight[3] = true;
+            ls.deg[4] = 0;   ls.highlight[4] = true;
+            ls.deg[5] = 90;  ls.highlight[5] = false;
             break;
     }
     return ls;
 }
 
-inline void append_lane_strip(const LaneStrip& ls, int canvas_w, int y_top, int strip_h,
+inline void clamp_poly_to_canvas(std::vector<Point>& poly, int canvas_w, int canvas_h) {
+    const int max_x = canvas_w - 2;
+    const int max_y = canvas_h - 2;
+    for (size_t i = 0; i < poly.size(); ++i) {
+        if (poly[i].x < 2) poly[i].x = 2;
+        else if (poly[i].x > max_x) poly[i].x = static_cast<int16_t>(max_x);
+        if (poly[i].y < 2) poly[i].y = 2;
+        else if (poly[i].y > max_y) poly[i].y = static_cast<int16_t>(max_y);
+    }
+}
+
+// Large, high-contrast 6-lane guidance strip:
+//   - Recommended lanes: Bright White (swatch 7), bold arrow + bottom highlight bar
+//   - Other lanes:       Bright BMW Orange (swatch 5), clearly visible day & night
+inline void append_lane_strip(const LaneStrip& ls, int canvas_w, int canvas_h, int y_top, int strip_h,
                               std::vector<ColoredPoly>& out) {
-    if (ls.count <= 0 || strip_h < 10) return;
-    int n = (ls.count > 4) ? 4 : ls.count;
-    int spacing = (canvas_w >= 150) ? 24 : 18;
-    int total_w = (n - 1) * spacing;
-    int start_x = canvas_w / 2 - total_w / 2;
-    int cy = y_top + strip_h - 2;
-    int len = strip_h - 3;
-    if (len < 10) len = 10;
-    int shaft = (canvas_w >= 150) ? 4 : 3;
-    int hw = (canvas_w >= 150) ? 10 : 8;
-    int hl = (canvas_w >= 150) ? 6 : 5;
-    for (int i = 0; i < n; ++i) {
-        int lx = start_x + i * spacing;
-        int deg = ls.deg[i];
-        std::vector<Point> poly;
-        if (deg == 90 || deg == -90) {
-            // Compact L-turn mini lane arrow (single simple polygon)
-            int dir = (deg > 0) ? 1 : -1;
-            int turn_y = y_top + 4;
-            int tip_x = lx + dir * (len / 2 + 2);
-            poly.push_back({static_cast<int16_t>(lx - dir * (shaft / 2)), static_cast<int16_t>(cy)});
-            poly.push_back({static_cast<int16_t>(lx - dir * (shaft / 2)), static_cast<int16_t>(turn_y - shaft / 2)});
-            poly.push_back({static_cast<int16_t>(tip_x - dir * hl), static_cast<int16_t>(turn_y - shaft / 2)});
-            poly.push_back({static_cast<int16_t>(tip_x - dir * hl), static_cast<int16_t>(turn_y - hw / 2)});
-            poly.push_back({static_cast<int16_t>(tip_x), static_cast<int16_t>(turn_y)});
-            poly.push_back({static_cast<int16_t>(tip_x - dir * hl), static_cast<int16_t>(turn_y + hw / 2)});
-            poly.push_back({static_cast<int16_t>(tip_x - dir * hl), static_cast<int16_t>(turn_y + shaft / 2)});
-            poly.push_back({static_cast<int16_t>(lx + dir * (shaft / 2)), static_cast<int16_t>(turn_y + shaft / 2)});
-            poly.push_back({static_cast<int16_t>(lx + dir * (shaft / 2)), static_cast<int16_t>(cy)});
-        } else {
-            poly = make_arrow(lx, cy, deg, len, shaft, hw, hl);
+    if (ls.count <= 0 || strip_h < 18) return;
+    const int n = (ls.count > 6) ? 6 : ls.count;
+    const bool big = (canvas_w >= 150 && strip_h >= 44);
+    const int margin = big ? 15 : 11;
+    const int span = canvas_w - 2 * margin;
+    const int spacing = (n > 1) ? (span / (n - 1)) : 0;
+    const int total_w = (n - 1) * spacing;
+    const int start_x = canvas_w / 2 - total_w / 2;
+
+    const int base_y = y_top + strip_h - (big ? 8 : 5);
+    const int hi_len = strip_h - (big ? 10 : 7);
+    const int lo_len = strip_h - (big ? 14 : 10);
+
+    // Emit orange (non-recommended) pass first, then white (recommended) pass so SetFillColor only switches once!
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool want_hi = (pass == 1);
+        const uint8_t col  = want_hi ? kHudFillColorWhite : kHudFillColorOrange;
+        const int len      = want_hi ? hi_len : lo_len;
+        const int shaft    = big ? (want_hi ? 7 : 5) : (want_hi ? 5 : 4);
+        const int hw       = big ? (want_hi ? 17 : 13) : (want_hi ? 12 : 9);
+        const int hl       = big ? (want_hi ? 13 : 10) : (want_hi ? 9 : 7);
+
+        for (int i = 0; i < n; ++i) {
+            if (ls.highlight[i] != want_hi) continue;
+            const int lx  = start_x + i * spacing;
+            const int deg = ls.deg[i];
+            std::vector<Point> poly;
+
+            if (deg == 90 || deg == -90) {
+                // Tall, bold L-turn arrow centered cleanly inside its lane slot
+                const int dir    = (deg > 0) ? 1 : -1;
+                const int reach  = big ? (want_hi ? 11 : 9) : (want_hi ? 8 : 7);
+                const int stem_x = lx - dir * (reach / 2 - 1);
+                const int turn_y = base_y - len + (hw / 2) + 2;
+                const int tip_x  = stem_x + dir * (reach + (shaft / 2) + 2);
+                const int neck_x = tip_x - dir * (hl - 2);
+                poly.push_back({static_cast<int16_t>(stem_x - dir * (shaft / 2)), static_cast<int16_t>(base_y)});
+                poly.push_back({static_cast<int16_t>(stem_x - dir * (shaft / 2)), static_cast<int16_t>(turn_y - shaft / 2)});
+                poly.push_back({static_cast<int16_t>(neck_x), static_cast<int16_t>(turn_y - shaft / 2)});
+                poly.push_back({static_cast<int16_t>(neck_x), static_cast<int16_t>(turn_y - hw / 2)});
+                poly.push_back({static_cast<int16_t>(tip_x), static_cast<int16_t>(turn_y)});
+                poly.push_back({static_cast<int16_t>(neck_x), static_cast<int16_t>(turn_y + hw / 2)});
+                poly.push_back({static_cast<int16_t>(neck_x), static_cast<int16_t>(turn_y + shaft / 2)});
+                poly.push_back({static_cast<int16_t>(stem_x + dir * (shaft / 2)), static_cast<int16_t>(turn_y + shaft / 2)});
+                poly.push_back({static_cast<int16_t>(stem_x + dir * (shaft / 2)), static_cast<int16_t>(base_y)});
+            } else if (deg == -180) {
+                // Compact crisp U-turn arrow (single polygon)
+                const int half_u = big ? 7 : 5;
+                const int top_y  = base_y - len + 2;
+                const int tip_y  = top_y + (len * 58) / 100;
+                const int rx     = lx + half_u;
+                const int ux     = lx - half_u;
+                const int s2     = shaft / 2;
+                poly.push_back({static_cast<int16_t>(rx + s2), static_cast<int16_t>(base_y)});
+                poly.push_back({static_cast<int16_t>(rx + s2), static_cast<int16_t>(top_y)});
+                poly.push_back({static_cast<int16_t>(ux - s2), static_cast<int16_t>(top_y)});
+                poly.push_back({static_cast<int16_t>(ux - s2), static_cast<int16_t>(tip_y - hl + 2)});
+                poly.push_back({static_cast<int16_t>(ux - hw / 2), static_cast<int16_t>(tip_y - hl + 2)});
+                poly.push_back({static_cast<int16_t>(ux), static_cast<int16_t>(tip_y)});
+                poly.push_back({static_cast<int16_t>(ux + hw / 2), static_cast<int16_t>(tip_y - hl + 2)});
+                poly.push_back({static_cast<int16_t>(ux + s2), static_cast<int16_t>(tip_y - hl + 2)});
+                poly.push_back({static_cast<int16_t>(ux + s2), static_cast<int16_t>(top_y + shaft)});
+                poly.push_back({static_cast<int16_t>(rx - s2), static_cast<int16_t>(top_y + shaft)});
+                poly.push_back({static_cast<int16_t>(rx - s2), static_cast<int16_t>(base_y)});
+            } else if (deg != 0) {
+                // Shift base slightly opposite the slant so diagonal arrow stays centered inside its lane slot
+                const int shift = (deg < 0) ? (big ? 5 : 3) : (big ? -5 : -3);
+                poly = make_arrow(lx + shift, base_y, deg, len, shaft, hw, hl);
+            } else {
+                poly = make_arrow(lx, base_y, 0, len, shaft, hw, hl);
+            }
+            clamp_poly_to_canvas(poly, canvas_w, canvas_h);
+            out.push_back({col, poly});
+
+            if (want_hi) {
+                int bar_hw = big ? 8 : 6;
+                int bar_y0 = base_y + (big ? 3 : 2);
+                int bar_y1 = bar_y0 + (big ? 3 : 2);
+                std::vector<Point> bar = make_rect(lx - bar_hw, bar_y0, lx + bar_hw, bar_y1);
+                clamp_poly_to_canvas(bar, canvas_w, canvas_h);
+                out.push_back({kHudFillColorWhite, bar});
+            }
         }
-        ColoredPoly cp = {ls.highlight[i] ? kHudFillColorFactory : kHudFillColorDim, poly};
-        out.push_back(cp);
     }
-}
-
-// Horizontal Fuel Gauge Bar (dim track + bright proportional fill)
-inline void append_fuel_bar(int fuel_pct, int x0, int y0, int x1, int y1,
-                            std::vector<ColoredPoly>& out) {
-    if (fuel_pct < 0 || x1 <= x0 + 8 || y1 <= y0 + 2) return;
-    if (fuel_pct > 100) fuel_pct = 100;
-    out.push_back({kHudFillColorDim, make_rect(x0, y0, x1, y1)});
-    int fill_w = ((x1 - x0) * fuel_pct + 50) / 100;
-    if (fill_w >= 2) {
-        out.push_back({kHudFillColorFactory, make_rect(x0, y0, x0 + fill_w, y1)});
-    }
-}
-
-// Vertical Approaching-Turn Distance Bar on left edge (<= 200m, shrinks toward turn)
-inline void append_approach_bar(int remain_m, int x0, int y0, int x1, int y1,
-                                std::vector<ColoredPoly>& out) {
-    if (remain_m < 0 || remain_m > 200 || y1 <= y0 + 8) return;
-    out.push_back({kHudFillColorDim, make_rect(x0, y0, x1, y1)});
-    int h = ((y1 - y0) * remain_m + 100) / 200;
-    if (h < 2) h = 2;
-    if (h > (y1 - y0)) h = y1 - y0;
-    out.push_back({kHudFillColorFactory, make_rect(x0, y1 - h, x1, y1)});
 }
 
 // Map official Baidu CarLife RouteGuideParams.java `nextTurn` code to BMW 6WA TurnKind:
@@ -673,78 +743,80 @@ inline Rect fit_glyph_box(int canvas_w, int canvas_h) {
     return r;
 }
 
-// Compose complete 6WA scene (strictly <= 18 polygons so KOMBI draws crisply in <120ms):
-//   Mode 1 (nav_active): Turn arrow + optional top-left speed-limit badge + optional bottom lane strip + left <=200m bar
-//   Mode 2 (!nav_active && assist_active): Large Speed-Limit Sign (circle + digits) + bottom fuel gauge bar
-//   Mode 3 (cruise standby): Sleek forward cruise arrow + optional speed-limit badge + prominent fuel gauge bar
-inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_turn, int32_t remain_dist_m,
+// Compose complete 2-mode 6WA scene (NO approach bar, NO fuel bar):
+//   Mode 1 (nav_active): Top-center main turn arrow + optional top-left speed-limit sign + large bottom 6-lane arrows
+//   Mode 2 (cruise):     Always shows forward guidance arrow (+ side-by-side speed-limit sign when active)
+inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_turn,
                                                 bool assist_active, int32_t camera_speed,
-                                                int fuel_pct, int canvas_w, int canvas_h) {
+                                                int canvas_w, int canvas_h) {
     std::vector<ColoredPoly> out;
     if (canvas_w < 40 || canvas_h < 40) { canvas_w = 126; canvas_h = 77; }
 
     const bool big_canvas = (canvas_w >= 150 && canvas_h >= 100);
-    const Rect base_box = fit_glyph_box(canvas_w, canvas_h);
+    const int cx = canvas_w / 2;
 
     if (nav_active) {
         const LaneStrip lanes = derive_lanes_from_turn(next_turn);
-        const bool show_lanes = (lanes.count > 0 && big_canvas);
+        const bool show_lanes = (lanes.count > 0);
         const bool show_badge = (assist_active && camera_speed > 0 && big_canvas);
 
-        Rect arrow_box = base_box;
+        Rect arrow_box;
         if (show_lanes) {
-            // Lift arrow slightly to make clean room for bottom lane strip
-            arrow_box.y0 = static_cast<int16_t>(base_box.y0 - 16);
-            if (arrow_box.y0 < 4) arrow_box.y0 = 4;
-            arrow_box.y1 = static_cast<int16_t>(canvas_h - 28);
+            // Strictly top-center main turn arrow so the 6-lane guidance strip below gets maximum height!
+            const int aw = big_canvas ? 54 : 36;
+            const int ah = big_canvas ? 54 : 34;
+            arrow_box.x0 = static_cast<int16_t>(cx - aw / 2);
+            arrow_box.x1 = static_cast<int16_t>(cx + aw / 2);
+            arrow_box.y0 = 2;
+            arrow_box.y1 = static_cast<int16_t>(2 + ah);
+        } else {
+            arrow_box = fit_glyph_box(canvas_w, canvas_h);
         }
-        if (show_badge) {
-            // Shift main arrow slightly right so top-left speed-limit badge never overlaps
-            arrow_box.x0 = static_cast<int16_t>(base_box.x0 + 18);
-            arrow_box.x1 = static_cast<int16_t>(base_box.x1 + 18);
-            if (arrow_box.x1 >= canvas_w - 4) {
-                int over = arrow_box.x1 - (canvas_w - 4);
-                arrow_box.x0 = static_cast<int16_t>(arrow_box.x0 - over);
-                arrow_box.x1 = static_cast<int16_t>(arrow_box.x1 - over);
-            }
-        }
+
         const auto polys = build_turn_polygons(map_carlife_turn(next_turn), arrow_box);
         for (size_t i = 0; i < polys.size(); ++i) {
             out.push_back({kHudFillColorFactory, polys[i]});
         }
         if (show_badge) {
-            append_speed_limit_sign(camera_speed, 26, 26, 21, out);
-        }
-        if (remain_dist_m >= 0 && remain_dist_m <= 200 && !show_badge) {
-            append_approach_bar(remain_dist_m, 6, 16, 12, show_lanes ? (canvas_h - 30) : (canvas_h - 14), out);
+            // Top-left speed-limit sign (x=2..42) -> zero overlap with top-center arrow (x=61..115)
+            append_speed_limit_sign(camera_speed, 22, 24, 20, out);
         }
         if (show_lanes) {
-            append_lane_strip(lanes, canvas_w, canvas_h - 23, 21, out);
-        }
-    } else if (assist_active && camera_speed > 0) {
-        // Mode 2: Cruise Speed-Camera / Speed-Limit Alert -> Large crisp Speed-Limit Sign + bottom fuel bar
-        int cx = (base_box.x0 + base_box.x1) / 2;
-        int cy = big_canvas ? (canvas_h / 2 - 8) : (canvas_h / 2);
-        int rad = big_canvas ? 38 : 26;
-        append_speed_limit_sign(camera_speed, cx, cy, rad, out);
-        if (fuel_pct >= 0 && big_canvas) {
-            append_fuel_bar(fuel_pct, 26, canvas_h - 12, canvas_w - 26, canvas_h - 5, out);
+            const int lane_y = big_canvas ? 60 : 39;
+            const int lane_h = canvas_h - lane_y - 2;
+            append_lane_strip(lanes, canvas_w, canvas_h, lane_y, lane_h, out);
         }
     } else {
-        // Mode 3: Cruise Standby -> Clean forward cruise arrow + optional speed-limit badge + fuel gauge bar
-        Rect cruise_box = base_box;
-        if (fuel_pct >= 0 && big_canvas) {
-            cruise_box.y0 = 14;
-            cruise_box.y1 = static_cast<int16_t>(canvas_h - 28);
-        }
-        const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-        for (size_t i = 0; i < polys.size(); ++i) {
-            out.push_back({kHudFillColorFactory, polys[i]});
-        }
-        if (fuel_pct >= 0) {
-            int bar_y0 = big_canvas ? (canvas_h - 16) : (canvas_h - 10);
-            int bar_y1 = big_canvas ? (canvas_h - 7)  : (canvas_h - 4);
-            append_fuel_bar(fuel_pct, 24, bar_y0, canvas_w - 24, bar_y1, out);
+        // Mode 2 (Cruise): ALWAYS show forward guidance arrow; if speed-limit is active, show sign + arrow side-by-side
+        if (assist_active && camera_speed > 0) {
+            if (big_canvas) {
+                append_speed_limit_sign(camera_speed, 40, canvas_h / 2, 34, out);
+                Rect cruise_box = {94, 14, static_cast<int16_t>(canvas_w - 16), static_cast<int16_t>(canvas_h - 14)};
+                const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
+                for (size_t i = 0; i < polys.size(); ++i) {
+                    out.push_back({kHudFillColorFactory, polys[i]});
+                }
+            } else {
+                append_speed_limit_sign(camera_speed, 28, canvas_h / 2, 22, out);
+                Rect cruise_box = {66, 8, static_cast<int16_t>(canvas_w - 10), static_cast<int16_t>(canvas_h - 8)};
+                const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
+                for (size_t i = 0; i < polys.size(); ++i) {
+                    out.push_back({kHudFillColorFactory, polys[i]});
+                }
+            }
+        } else {
+            const int aw = big_canvas ? 64 : 44;
+            const int top_m = big_canvas ? 10 : 8;
+            Rect cruise_box = {
+                static_cast<int16_t>(cx - aw / 2),
+                static_cast<int16_t>(top_m),
+                static_cast<int16_t>(cx + aw / 2),
+                static_cast<int16_t>(canvas_h - top_m)
+            };
+            const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
+            for (size_t i = 0; i < polys.size(); ++i) {
+                out.push_back({kHudFillColorFactory, polys[i]});
+            }
         }
     }
     return out;

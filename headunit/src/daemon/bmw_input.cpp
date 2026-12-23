@@ -2079,7 +2079,7 @@ struct BmwInputManager::Impl {
         return "电子眼";
     }
 
-    // Unified 3-mode 6WA renderer (Mode 1=Nav, Mode 2=Cruise Speed-Camera, Mode 3=Cruise Standby + Fuel%)
+    // Unified 2-mode 6WA renderer (Mode 1=Navigation, Mode 2=Cruise)
     void refresh_cluster_display() {
         bool need_clear = false;
         bool need_drain = false;
@@ -2108,17 +2108,23 @@ struct BmwInputManager::Impl {
 
         const bool nav_on    = hud_nav_active;
         const bool assist_on = hud_assist_active && (hud_assist_speed > 0 || hud_assist_dist_m > 0);
-        const int  mode      = nav_on ? 1 : (assist_on ? 2 : 3);
+        const int  mode      = nav_on ? 1 : 2; // Strictly 2 modes: 1=Nav, 2=Cruise
 
         // Build clean, balanced text strings for h2 (street/status), h3 (big number), h4 (unit)
         std::string dist_num, dist_unit, line2;
         char fuel_tag[28] = "";
+        char range_tag[28] = "";
         if (hud_fuel_pct >= 0) {
             if (hud_allow_unicode) std::snprintf(fuel_tag, sizeof(fuel_tag), "油%d%%", hud_fuel_pct);
             else                   std::snprintf(fuel_tag, sizeof(fuel_tag), "F%d%%", hud_fuel_pct);
         }
+        if (hud_fuel_range_km > 0) {
+            if (hud_allow_unicode) std::snprintf(range_tag, sizeof(range_tag), "续航%dkm", hud_fuel_range_km);
+            else                   std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
+        }
 
         if (mode == 1) {
+            // Mode 1 (Navigation): h3/h4 = turn distance, h2 = [限速 距离] <路名> [油%]
             hud6wa::format_distance(hud_nav_dist_m, &dist_num, &dist_unit);
             std::string cam_prefix;
             if (assist_on && hud_assist_speed > 0) {
@@ -2140,55 +2146,69 @@ struct BmwInputManager::Impl {
             } else if (fuel_tag[0]) {
                 line2 = fuel_tag;
             }
-        } else if (mode == 2) {
-            if (hud_assist_dist_m > 0) {
-                hud6wa::format_distance(hud_assist_dist_m, &dist_num, &dist_unit);
-            } else if (hud_assist_speed > 0) {
-                char sb[16];
-                std::snprintf(sb, sizeof(sb), "%d", static_cast<int>(hud_assist_speed));
-                dist_num  = sb;
-                dist_unit = "km/h";
-            }
-            line2 = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
-            if (fuel_tag[0]) { line2 += " "; line2 += fuel_tag; }
         } else {
-            // Mode 3: Cruise Standby -> Big Fuel % (or live speed fallback) + Cruise/Range status
-            if (hud_fuel_pct >= 0) {
+            // Mode 2 (Cruise): guidance arrow + Fuel% + Range km + Speed-Limit & Distance (NO "巡航" text!)
+            auto append_part = [](std::string& dst, const char* part) {
+                if (!part || !part[0]) return;
+                if (!dst.empty()) dst += " ";
+                dst += part;
+            };
+            if (assist_on && hud_assist_dist_m > 0) {
+                // Big number = camera remaining distance; line2 = speed limit + fuel% + range km
+                hud6wa::format_distance(hud_assist_dist_m, &dist_num, &dist_unit);
+                if (hud_assist_speed > 0) {
+                    char lb[24];
+                    std::snprintf(lb, sizeof(lb), hud_allow_unicode ? "限%d" : "L%d",
+                                  static_cast<int>(hud_assist_speed));
+                    append_part(line2, lb);
+                } else {
+                    std::string al = assist_type_label(hud_assist_type, 0, hud_allow_unicode);
+                    append_part(line2, al.c_str());
+                }
+                append_part(line2, fuel_tag);
+                append_part(line2, range_tag);
+            } else if (hud_fuel_pct >= 0) {
+                // Big number = Fuel %; line2 = [限速] + 续航<XXX>km
                 char fb[16];
                 std::snprintf(fb, sizeof(fb), "%d", hud_fuel_pct);
                 dist_num  = fb;
                 dist_unit = "%";
-                if (hud_fuel_range_km > 0) {
-                    char rb[48];
-                    std::snprintf(rb, sizeof(rb), hud_allow_unicode ? "巡航 续航%dkm" : "CRUISE %dkm",
-                                  hud_fuel_range_km);
-                    line2 = rb;
-                } else {
-                    line2 = hud_allow_unicode ? "巡航 油箱余量" : "CRUISE FUEL";
+                if (assist_on && hud_assist_speed > 0) {
+                    char lb[24];
+                    std::snprintf(lb, sizeof(lb), hud_allow_unicode ? "限%d" : "L%d",
+                                  static_cast<int>(hud_assist_speed));
+                    append_part(line2, lb);
                 }
+                if (range_tag[0]) {
+                    append_part(line2, range_tag);
+                } else if (line2.empty()) {
+                    line2 = hud_allow_unicode ? "油箱余量" : "FUEL";
+                }
+            } else if (assist_on && hud_assist_speed > 0) {
+                char sb[16];
+                std::snprintf(sb, sizeof(sb), "%d", static_cast<int>(hud_assist_speed));
+                dist_num  = sb;
+                dist_unit = "km/h";
+                line2     = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
             } else if (hud_car_speed_kmh >= 0) {
                 char sb[16];
                 std::snprintf(sb, sizeof(sb), "%d", hud_car_speed_kmh);
                 dist_num  = sb;
                 dist_unit = "km/h";
-                line2     = hud_allow_unicode ? "CarLife+ 巡航" : "CarLife+";
+                line2     = range_tag;
             } else {
                 dist_num  = "";
                 dist_unit = "";
-                line2     = hud_allow_unicode ? "CarLife+ 巡航" : "CarLife+";
+                line2     = range_tag;
             }
         }
 
         // Compute compact scene signature so polygons redraw ONLY when vector artwork actually changes
-        const int quant_approach = (mode == 1 && hud_nav_dist_m <= 200) ? ((hud_nav_dist_m + 12) / 25) : 99;
-        const int quant_fuel     = (hud_fuel_pct >= 0) ? ((hud_fuel_pct + 2) / 5) : 99;
         uint64_t scene_sig = 1469598103934665603ULL;
         auto mix = [&scene_sig](uint64_t v) { scene_sig = (scene_sig ^ v) * 1099511628211ULL; };
         mix(static_cast<uint64_t>(mode));
         mix(static_cast<uint64_t>(mode == 1 ? hud_nav_turn : 0));
         mix(static_cast<uint64_t>(assist_on ? hud_assist_speed : 0));
-        mix(static_cast<uint64_t>(quant_approach));
-        mix(static_cast<uint64_t>(mode != 1 ? quant_fuel : 0));
         mix(static_cast<uint64_t>(hud_canvas_w));
         mix(static_cast<uint64_t>(hud_canvas_h));
 
@@ -2207,8 +2227,8 @@ struct BmwInputManager::Impl {
             const uint16_t shown  = hud_visible_buf;
             const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
             const auto polys = hud6wa::build_6wa_scene(
-                nav_on, hud_nav_turn, hud_nav_dist_m, assist_on, hud_assist_speed,
-                hud_fuel_pct, hud_canvas_w, hud_canvas_h);
+                nav_on, hud_nav_turn, assist_on, hud_assist_speed,
+                hud_canvas_w, hud_canvas_h);
 
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), false);
             int cur_color = -1;
