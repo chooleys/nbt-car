@@ -75,6 +75,7 @@ public:
     void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m, const std::string& road_name);
     void update_cluster_assist(bool active, int32_t assistant_type, int32_t camera_speed, int32_t remain_dist_m);
     void set_cluster_fuel(int fuel_pct, int range_km);
+    void set_cluster_battery(int battery_pct);
     void set_cluster_streaming(bool streaming);
     void set_cluster_enabled(bool enabled);
     void set_rvc_auto_yield_enabled(bool enabled);

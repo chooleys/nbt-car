@@ -67,6 +67,9 @@ static const unsigned kModelGpsFeed   = 104;
 static const unsigned kActDayNight    = 107;
 static const unsigned kModelDayNight  = 108;
 static const unsigned kModelAbout     = 37;
+static const unsigned kModelAbout2    = 38;
+static const unsigned kModelAbout3    = 39;
+static const unsigned kModelAbout4    = 42;
 static const unsigned kActPfInstall   = 411;
 static const unsigned kActPfCheck     = 412;
 static const unsigned kActPfUninstall = 413;
@@ -162,6 +165,8 @@ bool g_cds_bound   = false;
 int  g_last_dn     = -1;
 int  g_last_fuel_p = -1;
 int  g_last_fuel_r = -1;
+int  g_last_batt   = -1;
+bool g_about_seeded = false;
 char g_last_pf_msg[96] = "";
 
 void hmi_log(const char* msg) {
@@ -568,17 +573,17 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "%s | %s | WFD Key:%s",
+        std::snprintf(status, sizeof(status), "v1.2.0 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "%s | DIRECT-03 Key: %s (wfd0)",
-                      running ? "Service: RUNNING" : "Service: IDLE",
+        std::snprintf(status, sizeof(status), "v1.2.0 | %s | DIRECT-03 Key: %s",
+                      running ? "RUNNING" : "IDLE",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "%s | Wi-Fi: %s | Key: %s",
-                      running ? "Service: RUNNING" : "Service: IDLE",
+        std::snprintf(status, sizeof(status), "v1.2.0 | %s | Wi-Fi: %s | Key: %s",
+                      running ? "RUNNING" : "IDLE",
                       has_ap ? ssid : "uap0/wfd0",
                       has_ap ? pass : "(see app)");
     }
@@ -586,13 +591,13 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.1.3-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.2.0-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
     if (std::fgets(line, sizeof(line), p) != nullptr) {
         trim_inplace(line);
-        // Expected: "nbt-carlinkd 1.0.9-id6-universal (...)"
+        // Expected: "nbt-carlinkd 1.2.0-id6-universal (...)"
         const char* sp1 = std::strchr(line, ' ');
         if (sp1 && sp1[1] != '\0') {
             const char* start = sp1 + 1;
@@ -607,30 +612,30 @@ void read_daemon_version(char* out_ver, size_t cap) {
     ::pclose(p);
 }
 
-void refresh_about_ui(void* self) {
+void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
-    read_daemon_version(ver, sizeof(ver));
+    if (quick_seed) {
+        std::snprintf(ver, sizeof(ver), "%s", "1.2.0-id6-universal");
+    } else {
+        read_daemon_version(ver, sizeof(ver));
+    }
     bool running   = is_daemon_pid_alive();
     bool streaming = is_overlay_streaming();
 
     char wfd_pass[64] = "";
     bool has_wfd = read_bmw_wfd_pass(wfd_pass, sizeof(wfd_pass));
 
-    char about[640];
-    std::snprintf(
-        about, sizeof(about),
-        "NBT-CarLink CarLife+ (BMW NBT EVO ID5/ID6)\n"
-        "Version: v%s (QNX 6.5.0 ARMv7)\n"
-        "HMI Plugin: v1.1.3 (Pure-C Safe ABI + CDS)\n"
-        "Status: %s\n"
-        "Wi-Fi: DIRECT-03 (Key: %s)\n"
-        "Features: 6WA HUD/Fuel/SpeedLimit/Lanes | GPS+Speed | Auto Day/Night\n"
-        "Install: /opt/carlink (Isolated from CarPlay & NBT-AAD)\n"
-        "Repo: github.com/chooleys/nbt-car",
-        ver,
-        streaming ? "STREAMING" : (running ? "RUNNING (Standby)" : "STOPPED"),
-        has_wfd ? wfd_pass : "(see app)");
-    set_model_str(self, kModelAbout, about);
+    char line1[128], line2[128], line3[128], line4[128];
+    std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.2.0 | Status: %s",
+                  streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
+    std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
+                  has_wfd ? wfd_pass : "(see app)");
+    std::snprintf(line4, sizeof(line4), "NBT-CarLink CarLife+ | github.com/chooleys/nbt-car");
+    set_model_str(self, kModelAbout,  line1);
+    set_model_str(self, kModelAbout2, line2);
+    set_model_str(self, kModelAbout3, line3);
+    set_model_str(self, kModelAbout4, line4);
 }
 
 void run_pf_action(void* self, const char* arg, const char* label) {
@@ -961,6 +966,27 @@ bool on_cds_fuel(void* /*app*/, const BmwBasicString16* value) {
     return true;
 }
 
+bool on_cds_battery(void* /*app*/, const BmwBasicString16* value) {
+    char text[160];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    // BMW CDS sensors.battery JSON: {"battery":78} (12V IBS SOC %, 255 = invalid)
+    int pct = cds_json_int(text, "battery", -1);
+    if (pct < 0 || pct > 100) return true;
+    if (pct != g_last_batt) {
+        g_last_batt = pct;
+        char logbuf[128];
+        std::snprintf(logbuf, sizeof(logbuf), "CDS sensors.battery=%d%%", pct);
+        hmi_log(logbuf);
+        FILE* fp = std::fopen(carlink::kShmemBattery, "w");
+        if (fp) {
+            std::fprintf(fp, "%d\n", pct);
+            std::fclose(fp);
+        }
+        send_ipc_event(carlink::IPC_CAR_BATTERY, pct, 0);
+    }
+    return true;
+}
+
 void bind_cds_properties_once(void* self) {
     if (g_cds_bound || !self || !g_api.bstr_ctor || !g_api.bstr_dtor) return;
     g_cds_bound = true;
@@ -985,6 +1011,14 @@ void bind_cds_properties_once(void* self) {
         g_api.bstr_dtor(&prop);
         hmi_log("CDS subscribed: sensors.fuel");
     }
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "sensors.battery");
+        BmwCdsDelegate dlg = {self, &on_cds_battery};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: sensors.battery");
+    }
 }
 
 void runnable_noop(void* /*r*/) {}
@@ -994,6 +1028,10 @@ void poll_runnable_tick(void* /*r*/) {
 
     if (!g_cds_bound) {
         bind_cds_properties_once(g_app);
+    }
+    if (!g_about_seeded) {
+        g_about_seeded = true;
+        refresh_about_ui(g_app, true);
     }
 
     const bool streaming = is_overlay_streaming();
@@ -1068,8 +1106,10 @@ bool app_on_init(void* self) {
         g_api.add_handler2(self, kStateProj, kHandlerVisible, &d_pvis);
         BmwActionDelegate d_set = {self, &on_settings_focus};
         g_api.add_handler2(self, kStateSettings, kHandlerFocus, &d_set);
+        g_api.add_handler2(self, kStateSettings, kHandlerVisible, &d_set);
         BmwActionDelegate d_about = {self, &on_about_focus};
         g_api.add_handler2(self, kStateAbout, kHandlerFocus, &d_about);
+        g_api.add_handler2(self, kStateAbout, kHandlerVisible, &d_about);
     }
 
     // Keep app_on_init minimal & synchronous-safe:

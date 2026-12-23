@@ -899,6 +899,24 @@ struct CarlifeHuServer::Impl {
         return ok;
     }
 
+    bool send_cmd_encrypted_quiet(uint32_t msg_id, const std::vector<uint8_t>& body, bool* out_enc) {
+        std::vector<uint8_t> wire = body;
+        bool enc = false;
+#ifdef CARLINK_USE_MBEDTLS
+        pthread_mutex_lock(&crypto_mu);
+        if (cmd_encrypted && !aes_key.empty()) {
+            std::vector<uint8_t> c;
+            if (aes_ecb_pkcs5_encrypt(aes_key, body.data(), body.size(), c)) {
+                wire.swap(c);
+                enc = true;
+            }
+        }
+        pthread_mutex_unlock(&crypto_mu);
+#endif
+        if (out_enc) *out_enc = enc;
+        return send_frame(CL_CH_CMD, msg_id, wire.data(), wire.size());
+    }
+
     bool send_cmd_reply(uint32_t msg_id, const std::vector<uint8_t>& body, const char* desc) {
         std::vector<uint8_t> wire = body;
         bool enc = false;
@@ -1547,15 +1565,21 @@ struct CarlifeHuServer::Impl {
             pb_u32(st, 7, 0);
             send_cmd_reply(kMsgChannelInfo, st, "CHANNEL_INFO");
 
-            // 4) 0x18052 FeatureConfig: CONTENT_ENCRYPTION=1 + DISABLE_RESOLUTION_OPTION=1
-            std::vector<uint8_t> e1, e2, feat;
+            // 4) 0x18052 FeatureConfig: CONTENT_ENCRYPTION=1 + DISABLE_RESOLUTION_OPTION=1 + VEHICLE_GPS=1
+            std::vector<uint8_t> e1, e2, e3, e4, feat;
             pb_str(e1, 1, "CONTENT_ENCRYPTION");
             pb_u32(e1, 2, 1);
             pb_str(e2, 1, "DISABLE_RESOLUTION_OPTION");
             pb_u32(e2, 2, 1);
-            pb_u32(feat, 1, 2);
+            pb_str(e3, 1, "VEHICLE_GPS");
+            pb_u32(e3, 2, sensor_feed_enabled ? 1U : 0U);
+            pb_str(e4, 1, "GPS_FORMAT");
+            pb_u32(e4, 2, 1);
+            pb_u32(feat, 1, 4);
             pb_bytes(feat, 2, e1.data(), e1.size());
             pb_bytes(feat, 2, e2.data(), e2.size());
+            pb_bytes(feat, 2, e3.data(), e3.size());
+            pb_bytes(feat, 2, e4.data(), e4.size());
             send_cmd_reply(kMsgCapability, feat, "FEATURE_CONFIG");
             break;
         }
@@ -2566,15 +2590,16 @@ bool CarlifeHuServer::send_vr_mic_pcm(const uint8_t* pcm_s16le, size_t byte_len)
 
 bool CarlifeHuServer::send_car_speed(int32_t speed_kmh, uint64_t timestamp_ms) {
     if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
-    if (impl_->sock_fds[CL_CH_DATA] < 0) return false;
+    if (impl_->sock_fds[CL_CH_CMD] < 0) return false;
     if (speed_kmh < 0) speed_kmh = 0;
     std::vector<uint8_t> body;
     pb_u32(body, 1, static_cast<uint64_t>(speed_kmh));
     pb_u32(body, 2, timestamp_ms);
     bool enc = false;
-    bool ok = impl_->send_data_encrypted(kMsgCarVelocity, body, &enc);
+    // Official Baidu CarLife: 0x0001800F (MSG_CMD_CAR_VELOCITY) belongs on CL_CH_CMD (channel 0x1)!
+    bool ok = impl_->send_cmd_encrypted_quiet(kMsgCarVelocity, body, &enc);
     if (impl_->speed_tx_logged < 5U || (impl_->speed_tx_logged % 120U) == 0U) {
-        std::printf("[CARLIFE-SENSOR] TX 0x1800f Speed=%dkm/h (%s) -> %s\n",
+        std::printf("[CARLIFE-SENSOR] TX CMD 0x1800f Speed=%dkm/h (%s) -> %s\n",
                     speed_kmh, enc ? "AES" : "plain", ok ? "OK" : "FAIL");
     }
     ++impl_->speed_tx_logged;
@@ -2583,7 +2608,7 @@ bool CarlifeHuServer::send_car_speed(int32_t speed_kmh, uint64_t timestamp_ms) {
 
 bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
     if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
-    if (impl_->sock_fds[CL_CH_DATA] < 0) return false;
+    if (impl_->sock_fds[CL_CH_CMD] < 0) return false;
     std::vector<uint8_t> body;
     pb_u32(body, 1, 1U); // antennaState = OK
     pb_u32(body, 2, 3U); // signalQuality = good
@@ -2606,9 +2631,10 @@ bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
     if (gps.sats_used > 0U) pb_u32(body, 18, gps.sats_used);
     pb_u32(body, 25, gps.timestamp_ms);
     bool enc = false;
-    bool ok = impl_->send_data_encrypted(kMsgCarGps, body, &enc);
+    // Official Baidu CarLife: 0x00018010 (MSG_CMD_CAR_GPS) belongs on CL_CH_CMD (channel 0x1)!
+    bool ok = impl_->send_cmd_encrypted_quiet(kMsgCarGps, body, &enc);
     if (impl_->gps_tx_logged < 5U || (impl_->gps_tx_logged % 60U) == 0U) {
-        std::printf("[CARLIFE-SENSOR] TX 0x18010 GPS=(%.6f,%.6f) alt=%dm spd=%ukm/h hdg=%u sats=%u (%s) -> %s\n",
+        std::printf("[CARLIFE-SENSOR] TX CMD 0x18010 GPS=(%.6f,%.6f) alt=%dm spd=%ukm/h hdg=%u sats=%u (%s) -> %s\n",
                     gps.lat_e6 / 1000000.0, gps.lon_e6 / 1000000.0, gps.height_m,
                     gps.speed_kmh, gps.heading_deg, gps.sats_used,
                     enc ? "AES" : "plain", ok ? "OK" : "FAIL");
@@ -2619,11 +2645,11 @@ bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
 
 bool CarlifeHuServer::send_car_gear(int32_t carlife_gear) {
     if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
-    if (impl_->sock_fds[CL_CH_DATA] < 0) return false;
+    if (impl_->sock_fds[CL_CH_CMD] < 0) return false;
     std::vector<uint8_t> body;
     pb_u32(body, 1, static_cast<uint64_t>(carlife_gear));
     bool enc = false;
-    return impl_->send_data_encrypted(kMsgCarGear, body, &enc);
+    return impl_->send_cmd_encrypted_quiet(kMsgCarGear, body, &enc);
 }
 
 bool CarlifeHuServer::send_day_night_mode(bool is_night) {

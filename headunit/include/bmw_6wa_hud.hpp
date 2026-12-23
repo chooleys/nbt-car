@@ -534,12 +534,13 @@ inline Rect fit_glyph_box(int canvas_w, int canvas_h) {
     return r;
 }
 
-// Compose clean 2-mode 6WA scene (NO compass, NO fabricated lane arrows, NO approach/fuel bars):
+// Compose clean 2-mode 6WA scene:
 //   Mode 1 (nav_active): Large OEM-sized main turn arrow (+ optional top-left speed-limit sign)
-//   Mode 2 (cruise):     Clean forward arrow (+ side-by-side speed-limit sign when active)
+//   Mode 2 (cruise):     NO arrow! Large live digital speedometer (+ left speed-limit sign when active;
+//                        speed turns bright BMW orange automatically when exceeding speed limit!)
 inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_turn,
                                                 bool assist_active, int32_t camera_speed,
-                                                int canvas_w, int canvas_h) {
+                                                int car_speed_kmh, int canvas_w, int canvas_h) {
     std::vector<ColoredPoly> out;
     if (canvas_w < 40 || canvas_h < 40) { canvas_w = 126; canvas_h = 77; }
 
@@ -567,36 +568,26 @@ inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_tu
             append_speed_limit_sign(camera_speed, 26, 26, 21, out);
         }
     } else {
-        // Mode 2 (Cruise): Clean forward guidance arrow (+ side-by-side speed-limit sign when active)
+        // Mode 2 (Cruise): Large crisp digital vehicle speedometer (NO arrow, NO compass)
+        const int spd = (car_speed_kmh >= 0) ? car_speed_kmh : 0;
+        const bool overspeed = (assist_active && camera_speed > 0 && car_speed_kmh > camera_speed);
+        const uint8_t spd_col = overspeed ? kHudFillColorOrange : kHudFillColorWhite;
+
         if (assist_active && camera_speed > 0) {
+            // Side-by-side: Left = Speed-Limit Sign (orange ring + white digits), Right = Live Speed (orange if overspeed!)
             if (big_canvas) {
                 append_speed_limit_sign(camera_speed, 40, canvas_h / 2, 34, out);
-                Rect cruise_box = {94, 14, static_cast<int16_t>(canvas_w - 16), static_cast<int16_t>(canvas_h - 14)};
-                const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-                for (size_t i = 0; i < polys.size(); ++i) {
-                    out.push_back({kHudFillColorFactory, polys[i]});
-                }
+                const int dh = (spd >= 100) ? 44 : 58;
+                append_vector_number(spd, canvas_w - 44, (canvas_h - dh) / 2, dh, spd_col, out);
             } else {
                 append_speed_limit_sign(camera_speed, 28, canvas_h / 2, 22, out);
-                Rect cruise_box = {66, 8, static_cast<int16_t>(canvas_w - 10), static_cast<int16_t>(canvas_h - 8)};
-                const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-                for (size_t i = 0; i < polys.size(); ++i) {
-                    out.push_back({kHudFillColorFactory, polys[i]});
-                }
+                const int dh = (spd >= 100) ? 28 : 38;
+                append_vector_number(spd, canvas_w - 30, (canvas_h - dh) / 2, dh, spd_col, out);
             }
         } else {
-            const int aw = big_canvas ? 64 : 44;
-            const int top_m = big_canvas ? 10 : 8;
-            Rect cruise_box = {
-                static_cast<int16_t>(cx - aw / 2),
-                static_cast<int16_t>(top_m),
-                static_cast<int16_t>(cx + aw / 2),
-                static_cast<int16_t>(canvas_h - top_m)
-            };
-            const auto polys = build_turn_polygons(kTurnStraight, cruise_box);
-            for (size_t i = 0; i < polys.size(); ++i) {
-                out.push_back({kHudFillColorFactory, polys[i]});
-            }
+            // Centered HUGE digital speedometer
+            const int dh = big_canvas ? ((spd >= 100) ? 58 : 74) : ((spd >= 100) ? 38 : 50);
+            append_vector_number(spd, cx, (canvas_h - dh) / 2, dh, spd_col, out);
         }
     }
     return out;

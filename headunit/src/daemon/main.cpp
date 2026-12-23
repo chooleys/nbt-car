@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.1.3-id6-universal (QNX 6.5.0 armv7 | 6WA-CleanNavCruise+AutoDisconnectRecovery+GpsSpeedFeed+AutoDayNight)\n");
+            std::printf("nbt-carlinkd 1.2.0-id6-universal (QNX 6.5.0 armv7 | 6WA-DigitalSpeed+Fuel+Batt+Alt+CmdGpsSpeedFeed+AutoDayNight)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.1.3-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.2.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
                 cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
                 cfg.auto_start_fullscreen, cfg.auto_day_night);
@@ -586,6 +586,15 @@ int main(int argc, char** argv) {
                 bmw_input.set_cluster_fuel(pct, rng);
             }
             std::fclose(ff);
+        }
+        FILE* fb = std::fopen(carlink::kShmemBattery, "r");
+        if (fb) {
+            int bpct = -1;
+            if (std::fscanf(fb, "%d", &bpct) == 1 && bpct >= 0 && bpct <= 100) {
+                std::printf("[DAEMON] Loaded cached BMW CDS battery=%d%%\n", bpct);
+                bmw_input.set_cluster_battery(bpct);
+            }
+            std::fclose(fb);
         }
     }
 
@@ -893,6 +902,12 @@ int main(int argc, char** argv) {
                     case carlink::IPC_CAR_FUEL: {
                         if (msg.arg0 >= 0 && msg.arg0 <= 100) {
                             bmw_input.set_cluster_fuel(msg.arg0, msg.arg1);
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_BATTERY: {
+                        if (msg.arg0 >= 0 && msg.arg0 <= 100) {
+                            bmw_input.set_cluster_battery(msg.arg0);
                         }
                         break;
                     }
