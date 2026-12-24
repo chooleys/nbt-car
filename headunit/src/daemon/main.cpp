@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.2.1-id6-universal (QNX 6.5.0 armv7 | 6WA-Convex7SegSpeed+OctSign+AllSub0-8+CmdGpsFeed)\n");
+            std::printf("nbt-carlinkd 1.2.2-id6-universal (QNX 6.5.0 armv7 | 6WA-NavRemainDistTime+CruiseSpeedTemp+Fuel+Batt+Alt)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -285,7 +285,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::printf("HUD6WA_TEST=DRAWING (node=0x%04X, showing right-turn 250m for 5s)...\n", host);
-            mgr.update_cluster_nav(true, 3, 250, "CarLife+ 6WA");
+            mgr.update_cluster_nav(true, 3, 250, 12500, 1080, "CarLife+ 6WA");
             for (int w = 0; w < 50; ++w) {
                 mgr.on_timer_tick();
                 ::usleep(100000);
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.2.1-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.2.2-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
                 cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
                 cfg.auto_start_fullscreen, cfg.auto_day_night);
@@ -495,7 +495,8 @@ int main(int argc, char** argv) {
     };
     carlife_cbs.on_nav_turn_info = [&bmw_input_ptr](const carlink::protocol::CarlifeNavTurnInfo& nav) {
         if (bmw_input_ptr) {
-            bmw_input_ptr->update_cluster_nav(nav.active, nav.next_turn, nav.remain_dist_m, nav.road_name);
+            bmw_input_ptr->update_cluster_nav(nav.active, nav.next_turn, nav.remain_dist_m,
+                                              nav.total_dist_m, nav.remain_time_s, nav.road_name);
         }
     };
     carlife_cbs.on_navi_assist_info = [&bmw_input_ptr](const carlink::protocol::CarlifeNaviAssistInfo& a) {
@@ -595,6 +596,16 @@ int main(int argc, char** argv) {
                 bmw_input.set_cluster_battery(bpct);
             }
             std::fclose(fb);
+        }
+        FILE* ft = std::fopen(carlink::kShmemTemp, "r");
+        if (ft) {
+            int t10 = -9999;
+            if (std::fscanf(ft, "%d", &t10) == 1 && t10 >= -400 && t10 <= 850) {
+                std::printf("[DAEMON] Loaded cached BMW CDS extTemp=%d.%dC\n",
+                            t10 / 10, (t10 < 0 ? -t10 : t10) % 10);
+                bmw_input.set_cluster_ext_temp(t10);
+            }
+            std::fclose(ft);
         }
     }
 
@@ -908,6 +919,12 @@ int main(int argc, char** argv) {
                     case carlink::IPC_CAR_BATTERY: {
                         if (msg.arg0 >= 0 && msg.arg0 <= 100) {
                             bmw_input.set_cluster_battery(msg.arg0);
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_TEMP: {
+                        if (msg.arg0 >= -400 && msg.arg0 <= 850) {
+                            bmw_input.set_cluster_ext_temp(msg.arg0);
                         }
                         break;
                     }

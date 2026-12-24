@@ -166,6 +166,7 @@ int  g_last_dn     = -1;
 int  g_last_fuel_p = -1;
 int  g_last_fuel_r = -1;
 int  g_last_batt   = -1;
+int  g_last_temp   = -9999;
 bool g_about_seeded = false;
 char g_last_pf_msg[96] = "";
 
@@ -573,16 +574,16 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "v1.2.1 | %s | %s | Key:%s",
+        std::snprintf(status, sizeof(status), "v1.2.2 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "v1.2.1 | %s | DIRECT-03 Key: %s",
+        std::snprintf(status, sizeof(status), "v1.2.2 | %s | DIRECT-03 Key: %s",
                       running ? "RUNNING" : "IDLE",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "v1.2.1 | %s | Wi-Fi: %s | Key: %s",
+        std::snprintf(status, sizeof(status), "v1.2.2 | %s | Wi-Fi: %s | Key: %s",
                       running ? "RUNNING" : "IDLE",
                       has_ap ? ssid : "uap0/wfd0",
                       has_ap ? pass : "(see app)");
@@ -591,7 +592,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.2.1-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.2.2-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -615,7 +616,7 @@ void read_daemon_version(char* out_ver, size_t cap) {
 void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
     if (quick_seed) {
-        std::snprintf(ver, sizeof(ver), "%s", "1.2.1-id6-universal");
+        std::snprintf(ver, sizeof(ver), "%s", "1.2.2-id6-universal");
     } else {
         read_daemon_version(ver, sizeof(ver));
     }
@@ -627,7 +628,7 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
 
     char line1[128], line2[128], line3[128], line4[128];
     std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
-    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.2.1 | Status: %s",
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.2.2 | Status: %s",
                   streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
     std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
                   has_wfd ? wfd_pass : "(see app)");
@@ -987,6 +988,54 @@ bool on_cds_battery(void* /*app*/, const BmwBasicString16* value) {
     return true;
 }
 
+int cds_json_temp_x10(const char* json, const char* key, int fallback) {
+    if (!json || !key) return fallback;
+    const char* p = std::strstr(json, key);
+    if (!p) return fallback;
+    p = std::strchr(p, ':');
+    if (!p) return fallback;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '"') ++p;
+    bool neg = false;
+    if (*p == '-') { neg = true; ++p; }
+    else if (*p == '+') { ++p; }
+    if (*p < '0' || *p > '9') return fallback;
+    int whole = 0;
+    while (*p >= '0' && *p <= '9') {
+        whole = whole * 10 + (*p - '0');
+        ++p;
+    }
+    int frac = 0;
+    if (*p == '.') {
+        ++p;
+        if (*p >= '0' && *p <= '9') frac = (*p - '0');
+    }
+    int v = whole * 10 + frac;
+    return neg ? -v : v;
+}
+
+bool on_cds_temp_exterior(void* /*app*/, const BmwBasicString16* value) {
+    char text[160];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    // BMW CDS sensors.temperatureExterior JSON: {"temperatureExterior": 14.0}
+    int t10 = cds_json_temp_x10(text, "temperatureExterior", -9999);
+    if (t10 < -400 || t10 > 850) return true;
+    if (t10 != g_last_temp) {
+        g_last_temp = t10;
+        char logbuf[128];
+        std::snprintf(logbuf, sizeof(logbuf), "CDS sensors.temperatureExterior=%d.%dC",
+                      t10 / 10, (t10 < 0 ? -t10 : t10) % 10);
+        hmi_log(logbuf);
+        FILE* fp = std::fopen(carlink::kShmemTemp, "w");
+        if (fp) {
+            std::fprintf(fp, "%d\n", t10);
+            std::fclose(fp);
+        }
+        send_ipc_event(carlink::IPC_CAR_TEMP, t10, 0);
+    }
+    return true;
+}
+
 void bind_cds_properties_once(void* self) {
     if (g_cds_bound || !self || !g_api.bstr_ctor || !g_api.bstr_dtor) return;
     g_cds_bound = true;
@@ -1018,6 +1067,14 @@ void bind_cds_properties_once(void* self) {
         g_api.cds_add_handler(self, &prop, 0U, &dlg);
         g_api.bstr_dtor(&prop);
         hmi_log("CDS subscribed: sensors.battery");
+    }
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "sensors.temperatureExterior");
+        BmwCdsDelegate dlg = {self, &on_cds_temp_exterior};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: sensors.temperatureExterior");
     }
 }
 
