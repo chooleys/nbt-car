@@ -523,6 +523,8 @@ struct BmwInputManager::Impl {
     bool              hud_nav_active;        // Mode 1: active TBT route (0x10030)
     int32_t           hud_nav_turn;
     int32_t           hud_nav_dist_m;
+    int32_t           hud_nav_total_m;       // Remaining route distance (meters, field 4)
+    int32_t           hud_nav_time_s;        // Remaining route time (seconds, field 7)
     std::string       hud_nav_road;
     uint64_t          hud_nav_ms;
     bool              hud_assist_active;     // Mode 2 / badge: speed camera / limit (0x10047)
@@ -534,6 +536,7 @@ struct BmwInputManager::Impl {
     int               hud_fuel_range_km;     // -1=unknown, km from BMW CDS sensors.fuel
     int               hud_battery_pct;       // -1=unknown, 0..100 from BMW CDS sensors.battery
     int               hud_altitude_m;        // -99999=unknown, meters from MOST CD/01 0x203 or 52/00 0x440
+    int               hud_ext_temp_x10;      // -9999=unknown, tenths of deg C (MOST 71/00 0x256 or CDS sensors.temperatureExterior)
     int               hud_car_speed_kmh;     // Latest MOST 05/00 fkt 0x621 speed (km/h)
     uint64_t          hud_speed_redraw_ms;   // Rate-limit cruise speedometer MOST redraws (>= 300ms)
     struct RecentHudCall {
@@ -640,6 +643,8 @@ struct BmwInputManager::Impl {
           hud_nav_active(false),
           hud_nav_turn(1),
           hud_nav_dist_m(0),
+          hud_nav_total_m(0),
+          hud_nav_time_s(0),
           hud_nav_ms(0),
           hud_assist_active(false),
           hud_assist_type(0),
@@ -650,6 +655,7 @@ struct BmwInputManager::Impl {
           hud_fuel_range_km(-1),
           hud_battery_pct(-1),
           hud_altitude_m(-99999),
+          hud_ext_temp_x10(-9999),
           hud_car_speed_kmh(-1),
           hud_speed_redraw_ms(0),
           hud_recent_idx(0),
@@ -1185,6 +1191,9 @@ struct BmwInputManager::Impl {
             handle_most_gps_raw(d, pay_len);
         } else if (fblock == 0xCDU && inst == 0x01U) {
             handle_most_gps_ext(fkt, d, pay_len);
+        } else if (fblock == 0x71U && inst == 0x00U && fkt == 0x256U && pay_len >= 1 && d[0] != 0xFFU) {
+            // BMW Climate.TemperatureExterior: deg C = raw * 0.5 - 40 -> tenths of C = raw * 5 - 400
+            set_cluster_ext_temp(static_cast<int>(d[0]) * 5 - 400);
         } else if (fblock == 0x20U) {
             if (fkt == 0x0C08U) {
                 handle_volume_status(d, pay_len);
@@ -2149,6 +2158,58 @@ struct BmwInputManager::Impl {
         return "电子眼";
     }
 
+    static std::string utf8_truncate_chars(const std::string& s, size_t max_chars) {
+        size_t i = 0, cnt = 0;
+        const size_t n = s.size();
+        while (i < n && cnt < max_chars) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            size_t k = (c < 0x80U) ? 1U : ((c & 0xE0U) == 0xC0U) ? 2U : ((c & 0xF0U) == 0xE0U) ? 3U : 4U;
+            if (i + k > n) break;
+            i += k;
+            ++cnt;
+        }
+        return s.substr(0, i);
+    }
+
+    static std::string format_trip_remain(int32_t total_m, int32_t time_s, bool allow_unicode) {
+        std::string res;
+        if (total_m > 0) {
+            char db[24];
+            if (total_m < 1000) {
+                std::snprintf(db, sizeof(db), "%dm", static_cast<int>(total_m));
+            } else if (total_m < 100000) {
+                int tenths = (static_cast<int>(total_m) + 50) / 100;
+                if ((tenths % 10) == 0) {
+                    std::snprintf(db, sizeof(db), "%dkm", tenths / 10);
+                } else {
+                    std::snprintf(db, sizeof(db), "%d.%dkm", tenths / 10, tenths % 10);
+                }
+            } else {
+                std::snprintf(db, sizeof(db), "%dkm", (static_cast<int>(total_m) + 500) / 1000);
+            }
+            res = db;
+        }
+        if (time_s > 0) {
+            int mins = (static_cast<int>(time_s) + 30) / 60;
+            if (mins < 1) mins = 1;
+            char tb[24];
+            if (mins < 60) {
+                std::snprintf(tb, sizeof(tb), allow_unicode ? "%d分" : "%dm", mins);
+            } else {
+                int hrs = mins / 60;
+                int rem = mins % 60;
+                if (rem == 0) {
+                    std::snprintf(tb, sizeof(tb), allow_unicode ? "%d时" : "%dh", hrs);
+                } else {
+                    std::snprintf(tb, sizeof(tb), allow_unicode ? "%d时%d分" : "%dh%dm", hrs, rem);
+                }
+            }
+            if (!res.empty()) res += " ";
+            res += tb;
+        }
+        return res;
+    }
+
     // Unified 2-mode 6WA renderer (Mode 1=Navigation, Mode 2=Cruise)
     void refresh_cluster_display() {
         bool need_clear = false;
@@ -2203,7 +2264,7 @@ struct BmwInputManager::Impl {
         }
 
         if (mode == 1) {
-            // Mode 1 (Navigation): h3/h4 = turn distance, h2 = [限速 距离] <路名> [油%]
+            // Mode 1 (Navigation): h3/h4 = next-turn distance, h2 = [限速] <路名> <剩余里程 剩余时间> (or 油%)
             hud6wa::format_distance(hud_nav_dist_m, &dist_num, &dist_unit);
             std::string cam_prefix;
             if (assist_on && hud_assist_speed > 0) {
@@ -2217,7 +2278,16 @@ struct BmwInputManager::Impl {
                 }
                 cam_prefix = cb;
             }
-            if (!hud_nav_road.empty()) {
+            std::string trip_remain = format_trip_remain(hud_nav_total_m, hud_nav_time_s, hud_allow_unicode);
+            if (!trip_remain.empty()) {
+                if (!hud_nav_road.empty()) {
+                    size_t road_cap = cam_prefix.empty() ? 8U : 5U;
+                    line2 = cam_prefix + utf8_truncate_chars(hud_nav_road, road_cap) + " " + trip_remain;
+                } else {
+                    line2 = cam_prefix + trip_remain;
+                    if (fuel_tag[0] && cam_prefix.empty()) { line2 += " "; line2 += fuel_tag; }
+                }
+            } else if (!hud_nav_road.empty()) {
                 line2 = cam_prefix + hud_nav_road;
                 if (fuel_tag[0]) { line2 += " "; line2 += fuel_tag; }
             } else if (!cam_prefix.empty()) {
@@ -2274,13 +2344,18 @@ struct BmwInputManager::Impl {
         }
 
         // Compute compact scene signature so polygons redraw ONLY when vector artwork actually changes
-        const int spd_sig = (mode == 2) ? ((hud_car_speed_kmh >= 0) ? hud_car_speed_kmh : 0) : 0;
+        const int spd_sig  = (mode == 2) ? ((hud_car_speed_kmh >= 0) ? hud_car_speed_kmh : 0) : 0;
+        const bool has_temp = (mode == 2 && hud_ext_temp_x10 >= -400 && hud_ext_temp_x10 <= 850);
+        const int temp_c    = has_temp
+            ? ((hud_ext_temp_x10 >= 0) ? ((hud_ext_temp_x10 + 5) / 10) : (-((-hud_ext_temp_x10 + 5) / 10)))
+            : 0;
         uint64_t scene_sig = 1469598103934665603ULL;
         auto mix = [&scene_sig](uint64_t v) { scene_sig = (scene_sig ^ v) * 1099511628211ULL; };
         mix(static_cast<uint64_t>(mode));
         mix(static_cast<uint64_t>(mode == 1 ? hud_nav_turn : 0));
         mix(static_cast<uint64_t>(assist_on ? hud_assist_speed : 0));
         mix(static_cast<uint64_t>(spd_sig));
+        mix(static_cast<uint64_t>(has_temp ? (temp_c + 100) : 999));
         mix(static_cast<uint64_t>(hud_canvas_w));
         mix(static_cast<uint64_t>(hud_canvas_h));
 
@@ -2300,7 +2375,7 @@ struct BmwInputManager::Impl {
             const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
             const auto polys = hud6wa::build_6wa_scene(
                 nav_on, hud_nav_turn, assist_on, hud_assist_speed,
-                hud_car_speed_kmh, hud_canvas_w, hud_canvas_h);
+                hud_car_speed_kmh, temp_c, has_temp, hud_canvas_w, hud_canvas_h);
 
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), false);
             int cur_color = -1;
@@ -2360,16 +2435,21 @@ struct BmwInputManager::Impl {
         if (need_drain) drain_hud_queue();
     }
 
-    void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m, const std::string& road_name) {
+    void update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m,
+                            int32_t total_dist_m, int32_t remain_time_s, const std::string& road_name) {
         const uint64_t now = mono_ms();
         pthread_mutex_lock(&hud_mu);
         hud_nav_active = active;
         if (active) {
-            hud_nav_turn   = next_turn;
-            hud_nav_dist_m = remain_dist_m;
-            hud_nav_road   = road_name;
-            hud_nav_ms     = now;
+            hud_nav_turn    = next_turn;
+            hud_nav_dist_m  = remain_dist_m;
+            hud_nav_total_m = total_dist_m;
+            hud_nav_time_s  = remain_time_s;
+            hud_nav_road    = road_name;
+            hud_nav_ms      = now;
         } else {
+            hud_nav_total_m = 0;
+            hud_nav_time_s  = 0;
             hud_nav_road.clear();
             hud_nav_ms = 0;
         }
@@ -2415,6 +2495,31 @@ struct BmwInputManager::Impl {
         pthread_mutex_unlock(&hud_mu);
         if (changed) {
             std::printf("[BMW-6WA] Battery SOC updated: %d%%\n", battery_pct);
+            refresh_cluster_display();
+        }
+    }
+
+    void set_cluster_ext_temp(int temp_c_x10) {
+        if (temp_c_x10 < -400 || temp_c_x10 > 850) return;
+        const int new_c = (temp_c_x10 >= 0) ? ((temp_c_x10 + 5) / 10) : (-((-temp_c_x10 + 5) / 10));
+        bool need_refresh = false;
+        bool log_it = false;
+        pthread_mutex_lock(&hud_mu);
+        const bool had = (hud_ext_temp_x10 >= -400 && hud_ext_temp_x10 <= 850);
+        const int old_c = had
+            ? ((hud_ext_temp_x10 >= 0) ? ((hud_ext_temp_x10 + 5) / 10) : (-((-hud_ext_temp_x10 + 5) / 10)))
+            : -999;
+        if (!had || old_c != new_c) {
+            log_it = true;
+            if (hud_enabled && hud_streaming && !hud_nav_active) need_refresh = true;
+        }
+        hud_ext_temp_x10 = temp_c_x10;
+        pthread_mutex_unlock(&hud_mu);
+        if (log_it) {
+            std::printf("[BMW-6WA] Exterior temperature updated: %d.%d C (-> %d C)\n",
+                        temp_c_x10 / 10, (temp_c_x10 < 0 ? -temp_c_x10 : temp_c_x10) % 10, new_c);
+        }
+        if (need_refresh) {
             refresh_cluster_display();
         }
     }
@@ -2590,9 +2695,10 @@ void BmwInputManager::on_timer_tick() {
 }
 
 void BmwInputManager::update_cluster_nav(bool active, int32_t next_turn, int32_t remain_dist_m,
+                                         int32_t total_dist_m, int32_t remain_time_s,
                                          const std::string& road_name) {
     if (impl_ && impl_->running) {
-        impl_->update_cluster_nav(active, next_turn, remain_dist_m, road_name);
+        impl_->update_cluster_nav(active, next_turn, remain_dist_m, total_dist_m, remain_time_s, road_name);
     }
 }
 
@@ -2612,6 +2718,12 @@ void BmwInputManager::set_cluster_fuel(int fuel_pct, int range_km) {
 void BmwInputManager::set_cluster_battery(int battery_pct) {
     if (impl_) {
         impl_->set_cluster_battery(battery_pct);
+    }
+}
+
+void BmwInputManager::set_cluster_ext_temp(int temp_c_x10) {
+    if (impl_) {
+        impl_->set_cluster_ext_temp(temp_c_x10);
     }
 }
 

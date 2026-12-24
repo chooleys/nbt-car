@@ -50,8 +50,9 @@ struct CarlifeNavTurnInfo {
     int32_t     action;        // CarlifeNaviNextTurnInfo.action: 1=START, 2=UPDATE, 3=END/ARRIVED
     int32_t     next_turn;     // CarlifeNaviNextTurnInfo.nextTurn: 1=straight, 2=slight-R, 3=R, 7=L, 24=arrive...
     std::string road_name;     // Upcoming road name (UTF-8)
-    int32_t     total_dist_m;  // Total segment distance (meters)
-    int32_t     remain_dist_m; // Remaining distance to next turn (meters)
+    int32_t     total_dist_m;  // Total remaining route distance (meters, field 4)
+    int32_t     remain_dist_m; // Remaining distance to next turn (meters, field 5)
+    int32_t     remain_time_s; // Remaining route time (seconds, field 7)
 };
 
 struct CarlifeNaviAssistInfo {

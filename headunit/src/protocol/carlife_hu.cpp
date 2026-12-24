@@ -1231,6 +1231,7 @@ struct CarlifeHuServer::Impl {
         info.next_turn     = 0;
         info.total_dist_m  = 0;
         info.remain_dist_m = 0;
+        info.remain_time_s = 0;
 
         size_t pos = 0;
         size_t icon_bytes = 0;
@@ -1249,6 +1250,7 @@ struct CarlifeHuServer::Impl {
                 else if (fn == 2) info.next_turn = sv;
                 else if (fn == 4) info.total_dist_m = sv;
                 else if (fn == 5) info.remain_dist_m = sv;
+                else if (fn == 7) info.remain_time_s = sv;
             } else if (wt == 2) {
                 uint64_t slen = 0;
                 if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
@@ -1272,7 +1274,7 @@ struct CarlifeHuServer::Impl {
         // Official CarlifeNaviNextTurnInfo schema:
         //   field 1 action: 1=START, 2=UPDATE, 3=END/ARRIVED
         //   field 2 nextTurn: 1=straight, 2=slight-R, 3=R, 5=U-turn, 7=L, 8=slight-L, 9/10=roundabout, 24=arrive
-        //   field 3 roadName, field 4 totalDistance (m), field 5 remainDistance (m), field 6 turnIconData
+        //   field 3 roadName, field 4 totalDistance (m), field 5 remainDistance (m), field 6 turnIconData, field 7 time (s)
         if (info.action == 3) {
             info.active = false;
         } else {
@@ -1282,9 +1284,10 @@ struct CarlifeHuServer::Impl {
             }
         }
         nav_packet_seen = true;
-        std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm road='%s' icon=%uB (%s)\n",
+        std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm time=%ds road='%s' icon=%uB (%s)\n",
                     msg_id, info.action, info.next_turn, info.remain_dist_m, info.total_dist_m,
-                    info.road_name.c_str(), static_cast<unsigned>(icon_bytes), parsed_any ? "OK" : "empty");
+                    info.remain_time_s, info.road_name.c_str(), static_cast<unsigned>(icon_bytes),
+                    parsed_any ? "OK" : "empty");
         if (parsed_any && cbs.on_nav_turn_info) {
             cbs.on_nav_turn_info(info);
         }
@@ -1299,6 +1302,7 @@ struct CarlifeHuServer::Impl {
             off.next_turn     = 0;
             off.total_dist_m  = 0;
             off.remain_dist_m = 0;
+            off.remain_time_s = 0;
             cbs.on_nav_turn_info(off);
         }
     }

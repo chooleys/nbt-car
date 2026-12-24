@@ -16,6 +16,7 @@ static const char* kShmemLogFile    = "/dev/shmem/nbt-carlink.log";
 static const char* kShmemDayNight   = "/dev/shmem/nbt-carlink-daynight";
 static const char* kShmemFuel       = "/dev/shmem/nbt-carlink-fuel";
 static const char* kShmemBattery    = "/dev/shmem/nbt-carlink-battery";
+static const char* kShmemTemp       = "/dev/shmem/nbt-carlink-temp";
 
 // HMI <-> Daemon IPC opcodes (binary fixed header + payload over AF_UNIX)
 enum IpcOpcode : uint16_t {
@@ -41,6 +42,7 @@ enum IpcOpcode : uint16_t {
     IPC_CAR_DAYNIGHT       = 0x0402, // arg0: 1=day, 2=night (BMW CDS vehicle.dayNightChangeOver)
     IPC_CAR_FUEL           = 0x0403, // arg0: fuel_pct (0..100), arg1: range_km (or -1)
     IPC_CAR_BATTERY        = 0x0404, // arg0: 12V IBS battery SOC percent (0..100, BMW CDS sensors.battery)
+    IPC_CAR_TEMP           = 0x0405, // arg0: exterior ambient temp in tenths of C (e.g. 225 = 22.5 C)
 };
 
 enum KeyCode : int32_t {

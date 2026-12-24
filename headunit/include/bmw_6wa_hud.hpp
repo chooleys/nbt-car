@@ -348,6 +348,79 @@ inline void append_vector_number(int value, int cx, int y0, int digit_h, uint8_t
     }
 }
 
+// Draw crisp Ambient Temperature (e.g. "22°C", "-3°C") using 100% strict 4-vertex convex quads!
+inline void append_vector_temp_c(int temp_c, int cx, int y0, int digit_h, uint8_t color,
+                                 std::vector<ColoredPoly>& out) {
+    if (digit_h < 12) return;
+    if (temp_c < -40) temp_c = -40;
+    if (temp_c > 85)  temp_c = 85;
+    const bool neg = (temp_c < 0);
+    int v = neg ? -temp_c : temp_c;
+    int ds[2], cnt = 0;
+    do { ds[cnt++] = v % 10; v /= 10; } while (v && cnt < 2);
+
+    const int dw   = (digit_h * 52 + 50) / 100;
+    int t          = (digit_h * 16 + 50) / 100;
+    if (t < 3) t   = 3;
+    int gap        = (digit_h * 14 + 50) / 100;
+    if (gap < 2) gap = 2;
+    const int neg_w = neg ? (dw * 65 / 100 + gap) : 0;
+    const int deg_s = (t + 1 >= 4) ? (t + 1) : 4;
+    const int c_w   = (dw * 88 + 50) / 100;
+    const int num_w = cnt * dw + (cnt - 1) * gap;
+    const int total_w = neg_w + num_w + gap + deg_s + gap + c_w;
+
+    int x = cx - total_w / 2;
+    const int y1  = y0 + digit_h;
+    const int ym0 = y0 + (digit_h - t) / 2;
+    const int ym1 = ym0 + t;
+
+    if (neg) {
+        int mw = dw * 65 / 100;
+        out.push_back({color, make_rect(x, ym0, x + mw, ym1)});
+        x += mw + gap;
+    }
+
+    // Draw digits using the same 4-vertex convex 7-segment strokes
+    static const uint8_t kSegMask[10] = {
+        0x3FU, 0x06U, 0x5BU, 0x4FU, 0x66U, 0x6DU, 0x7DU, 0x07U, 0x7FU, 0x6FU
+    };
+    for (int i = cnt - 1; i >= 0; --i, x += dw + gap) {
+        const uint8_t m = kSegMask[ds[i]];
+        const int x0 = x;
+        const int x1 = x + dw;
+        if (ds[i] == 1) {
+            int rx0 = x0 + (dw - t) / 2;
+            out.push_back({color, make_rect(rx0, y0, rx0 + t, y1)});
+            continue;
+        }
+        if (m & 0x01U) out.push_back({color, make_rect(x0, y0, x1, y0 + t)});
+        if (m & 0x40U) out.push_back({color, make_rect(x0, ym0, x1, ym1)});
+        if (m & 0x08U) out.push_back({color, make_rect(x0, y1 - t, x1, y1)});
+        if ((m & 0x30U) == 0x30U) {
+            out.push_back({color, make_rect(x0, y0, x0 + t, y1)});
+        } else {
+            if (m & 0x20U) out.push_back({color, make_rect(x0, y0, x0 + t, ym1)});
+            if (m & 0x10U) out.push_back({color, make_rect(x0, ym0, x0 + t, y1)});
+        }
+        if ((m & 0x06U) == 0x06U) {
+            out.push_back({color, make_rect(x1 - t, y0, x1, y1)});
+        } else {
+            if (m & 0x02U) out.push_back({color, make_rect(x1 - t, y0, x1, ym1)});
+            if (m & 0x04U) out.push_back({color, make_rect(x1 - t, ym0, x1, y1)});
+        }
+    }
+
+    // Crisp top-aligned degree square '°' (1 convex quad)
+    out.push_back({color, make_rect(x, y0 + 1, x + deg_s, y0 + 1 + deg_s)});
+    x += deg_s + gap;
+
+    // Crisp capital 'C' (3 convex quads: top, left, bottom)
+    out.push_back({color, make_rect(x, y0, x + c_w, y0 + t)});
+    out.push_back({color, make_rect(x, y0, x + t, y1)});
+    out.push_back({color, make_rect(x, y1 - t, x + c_w, y1)});
+}
+
 // Draw Speed-Limit Sign using 8 strict 4-vertex convex ring quads (orange) + 4-vertex 7-seg digits (white)
 inline void append_speed_limit_sign(int speed_kmh, int cx, int cy, int radius,
                                     std::vector<ColoredPoly>& out) {
@@ -528,11 +601,12 @@ inline Rect fit_glyph_box(int canvas_w, int canvas_h) {
 
 // Compose clean 2-mode 6WA scene:
 //   Mode 1 (nav_active): Large OEM-sized main turn arrow (+ optional top-left speed-limit sign)
-//   Mode 2 (cruise):     NO arrow! Large live digital speedometer (+ left speed-limit sign when active;
-//                        speed turns bright BMW orange automatically when exceeding speed limit!)
+//   Mode 2 (cruise):     NO arrow! Large live digital speedometer + ambient temp (°C) directly below speed
+//                        (+ left speed-limit sign when active; speed turns orange when exceeding limit)
 inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_turn,
                                                 bool assist_active, int32_t camera_speed,
-                                                int car_speed_kmh, int canvas_w, int canvas_h) {
+                                                int car_speed_kmh, int ext_temp_c, bool has_temp,
+                                                int canvas_w, int canvas_h) {
     std::vector<ColoredPoly> out;
     if (canvas_w < 40 || canvas_h < 40) { canvas_w = 126; canvas_h = 77; }
 
@@ -560,27 +634,51 @@ inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_tu
             append_speed_limit_sign(camera_speed, 26, 26, 21, out);
         }
     } else {
-        // Mode 2 (Cruise): Large crisp 4-vertex convex 7-segment digital speedometer (NO arrow, NO compass)
+        // Mode 2 (Cruise): Large crisp 4-vertex convex 7-segment digital speedometer + ambient temp directly below
         const int spd = (car_speed_kmh >= 0) ? car_speed_kmh : 0;
         const bool overspeed = (assist_active && camera_speed > 0 && car_speed_kmh > camera_speed);
         // Factory swatch 4 (white by day / BMW orange by night, car-verified!) -> bright orange 5 on overspeed
         const uint8_t spd_col = overspeed ? kHudFillColorOrange : kHudFillColorFactory;
 
         if (assist_active && camera_speed > 0) {
-            // Side-by-side: Left = Speed-Limit Sign, Right = Live Speed (orange if overspeed!)
+            // Side-by-side: Left = Speed-Limit Sign, Right = Live Speed (+ ambient temp underneath)
             if (big_canvas) {
-                append_speed_limit_sign(camera_speed, 40, canvas_h / 2, 34, out);
-                const int dh = (spd >= 100) ? 40 : 54;
-                append_vector_number(spd, canvas_w - 44, (canvas_h - dh) / 2, dh, spd_col, out);
+                append_speed_limit_sign(camera_speed, 40, has_temp ? 52 : (canvas_h / 2), 34, out);
+                if (has_temp) {
+                    const int dh = (spd >= 100) ? 38 : 50;
+                    append_vector_number(spd, canvas_w - 44, 16, dh, spd_col, out);
+                    append_vector_temp_c(ext_temp_c, canvas_w - 44, 84, 22, kHudFillColorOrange, out);
+                } else {
+                    const int dh = (spd >= 100) ? 40 : 54;
+                    append_vector_number(spd, canvas_w - 44, (canvas_h - dh) / 2, dh, spd_col, out);
+                }
             } else {
                 append_speed_limit_sign(camera_speed, 28, canvas_h / 2, 22, out);
-                const int dh = (spd >= 100) ? 26 : 36;
-                append_vector_number(spd, canvas_w - 30, (canvas_h - dh) / 2, dh, spd_col, out);
+                if (has_temp) {
+                    const int dh = (spd >= 100) ? 24 : 32;
+                    append_vector_number(spd, canvas_w - 30, 8, dh, spd_col, out);
+                    append_vector_temp_c(ext_temp_c, canvas_w - 30, 48, 16, kHudFillColorOrange, out);
+                } else {
+                    const int dh = (spd >= 100) ? 26 : 36;
+                    append_vector_number(spd, canvas_w - 30, (canvas_h - dh) / 2, dh, spd_col, out);
+                }
             }
         } else {
-            // Centered HUGE digital speedometer (strictly inside 176x126 / 126x77 canvas bounds)
-            const int dh = big_canvas ? ((spd >= 100) ? 58 : 72) : ((spd >= 100) ? 38 : 48);
-            append_vector_number(spd, cx, (canvas_h - dh) / 2, dh, spd_col, out);
+            // Centered HUGE digital speedometer + ambient temp (°C) directly below speed
+            if (has_temp) {
+                if (big_canvas) {
+                    const int dh = (spd >= 100) ? 50 : 62;
+                    append_vector_number(spd, cx, 10, dh, spd_col, out);
+                    append_vector_temp_c(ext_temp_c, cx, 86, 26, kHudFillColorOrange, out);
+                } else {
+                    const int dh = (spd >= 100) ? 32 : 40;
+                    append_vector_number(spd, cx, 5, dh, spd_col, out);
+                    append_vector_temp_c(ext_temp_c, cx, 52, 18, kHudFillColorOrange, out);
+                }
+            } else {
+                const int dh = big_canvas ? ((spd >= 100) ? 58 : 72) : ((spd >= 100) ? 38 : 48);
+                append_vector_number(spd, cx, (canvas_h - dh) / 2, dh, spd_col, out);
+            }
         }
     }
     return out;
