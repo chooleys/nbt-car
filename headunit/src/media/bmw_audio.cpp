@@ -649,9 +649,10 @@ struct BmwAudioEngine::Impl {
     StereoFrameRing         media_ring; // 1.5s cap, trimmed at 350ms
     StereoFrameRing         tts_ring;   // 6.0s cap (CarLife bursts full sentences ahead of real-time)
 
-    // Ducking state (owned by playback worker thread)
+    // Ducking & ground-truth playback state
     float                   media_duck_gain;
     uint64_t                last_tts_audible_ms;
+    volatile uint64_t       last_media_audible_ms;
     unsigned                audible_pcm_streak;
 
     // Persistent Car Roof Microphone Uplink ("/output_mono_AirPlayUL", 16kHz mono)
@@ -685,6 +686,7 @@ struct BmwAudioEngine::Impl {
           tts_ring(kA2iRate44k * 6),       // 264,600 frames (~6.0s)
           media_duck_gain(1.0f),
           last_tts_audible_ms(0),
+          last_media_audible_ms(0),
           audible_pcm_streak(0),
           mic_handle(nullptr),
           mic_thread_started(false),
@@ -1252,8 +1254,9 @@ void BmwAudioEngine::on_session_started() {
 }
 
 void BmwAudioEngine::on_session_ended() {
-    impl_->session_active     = false;
-    impl_->audible_pcm_streak = 0;
+    impl_->session_active        = false;
+    impl_->audible_pcm_streak    = 0;
+    impl_->last_media_audible_ms = 0;
     stop_vr_mic_capture("session ended");
     impl_->media_ring.clear();
     impl_->tts_ring.clear();
@@ -1270,6 +1273,7 @@ void BmwAudioEngine::configure_media(uint32_t sample_rate, uint32_t channels, ui
 }
 
 void BmwAudioEngine::stop_media(bool pause_only) {
+    impl_->last_media_audible_ms = 0;
     impl_->media_ring.clear();
     impl_->media_rs.reset();
     std::printf("[BMW-AUDIO] MEDIA stream %s\n", pause_only ? "paused" : "stopped");
@@ -1277,8 +1281,12 @@ void BmwAudioEngine::stop_media(bool pause_only) {
 
 void BmwAudioEngine::feed_media_pcm(const uint8_t* pcm_s16le, size_t byte_len) {
     if (!pcm_s16le || byte_len < 2 || !impl_->initialized) return;
+    const bool audible = pcm_has_audible_signal(pcm_s16le, byte_len);
+    if (audible) {
+        impl_->last_media_audible_ms = monotonic_ms();
+    }
     if (!impl_->play_thread_started) {
-        if (!pcm_has_audible_signal(pcm_s16le, byte_len)) {
+        if (!audible) {
             impl_->audible_pcm_streak = 0;
             return;
         }
@@ -1417,6 +1425,13 @@ bool BmwAudioEngine::is_vr_mic_active() const {
 
 bool BmwAudioEngine::is_a2i_route_active() const {
     return impl_->play_thread_started && (impl_->route_requested || impl_->route_granted);
+}
+
+bool BmwAudioEngine::is_media_playing() const {
+    uint64_t last = impl_->last_media_audible_ms;
+    if (last == 0) return false;
+    uint64_t now = monotonic_ms();
+    return (now >= last && (now - last) <= 4000ULL);
 }
 
 void BmwAudioEngine::on_timer_tick() {

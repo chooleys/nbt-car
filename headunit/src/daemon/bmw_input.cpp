@@ -538,7 +538,9 @@ struct BmwInputManager::Impl {
     int               hud_altitude_m;        // -99999=unknown, meters from MOST CD/01 0x203 or 52/00 0x440
     int               hud_ext_temp_x10;      // -9999=unknown, tenths of deg C (MOST 71/00 0x256 or CDS sensors.temperatureExterior)
     int               hud_car_speed_kmh;     // Latest MOST 05/00 fkt 0x621 speed (km/h)
-    uint64_t          hud_speed_redraw_ms;   // Rate-limit cruise speedometer MOST redraws (>= 300ms)
+    uint64_t          hud_speed_redraw_ms;   // Rate-limit cruise speedometer MOST redraws (>= 450ms)
+    bool              hud_dirty;             // Deferred refresh waiting for current MOST frame to finish
+    uint64_t          hud_last_frame_ms;     // Timestamp when last vector frame was enqueued
     struct RecentHudCall {
         uint16_t fkt;
         uint16_t handle;
@@ -596,6 +598,8 @@ struct BmwInputManager::Impl {
     uint64_t          wheel_skip_ms;
     uint64_t          mfl_cluster_list_until_ms; // Suspend thumb-wheel skip while cluster Call History / list is open
     uint64_t          last_mute_toggle_ms;       // Deduplicate 0x20 AudioMaster Mute vs 0x15/0C knob press
+    uint64_t          media_toggle_override_until_ms; // Short hold after our own toggle before PCM catches up
+    bool              media_toggle_target_paused;
 
     // AudioMaster (0x20 / 0x0C08) amplifier volume deduplication state
     int               last_vol_level;
@@ -658,6 +662,8 @@ struct BmwInputManager::Impl {
           hud_ext_temp_x10(-9999),
           hud_car_speed_kmh(-1),
           hud_speed_redraw_ms(0),
+          hud_dirty(false),
+          hud_last_frame_ms(0),
           hud_recent_idx(0),
           hud_acks_logged(0),
           hud_errs_logged(0),
@@ -688,6 +694,8 @@ struct BmwInputManager::Impl {
           wheel_skip_ms(0),
           mfl_cluster_list_until_ms(0),
           last_mute_toggle_ms(0),
+          media_toggle_override_until_ms(0),
+          media_toggle_target_paused(false),
           last_vol_level(-1),
           last_vol_max(-1),
           last_vol_min(-1),
@@ -1367,15 +1375,19 @@ struct BmwInputManager::Impl {
                     ++s_speed_logs;
                     std::printf("[BMW-SPEED] MOST 05/00 fkt 0x621: raw=%u -> %d km/h\n", raw, static_cast<int>(kmh));
                 }
-                // Update live 6WA digital speedometer (max ~3 Hz) & CarLife+ speed feed (max ~2 Hz)
+                // Update live 6WA digital speedometer (strict single-frame serialization prevents garbled digits!)
                 bool cruise_speed_refresh = false;
                 pthread_mutex_lock(&hud_mu);
                 if (hud_car_speed_kmh != kmh) {
                     hud_car_speed_kmh = kmh;
-                    if (hud_enabled && hud_streaming && !hud_nav_active &&
-                        (hud_speed_redraw_ms == 0 || (now - hud_speed_redraw_ms) >= 300ULL)) {
-                        hud_speed_redraw_ms  = now;
-                        cruise_speed_refresh = true;
+                    if (hud_enabled && hud_streaming && !hud_nav_active) {
+                        hud_dirty = true;
+                        if (hud_queue.empty() && hud_in_flight.empty() &&
+                            (hud_speed_redraw_ms == 0 || (now - hud_speed_redraw_ms) >= 450ULL)) {
+                            hud_speed_redraw_ms  = now;
+                            hud_dirty            = false;
+                            cruise_speed_refresh = true;
+                        }
                     }
                 }
                 pthread_mutex_unlock(&hud_mu);
@@ -1401,20 +1413,52 @@ struct BmwInputManager::Impl {
         }
     }
 
-    void trigger_mute_pause(bool muted, const char* source) {
+    // Unified ground-truth media play/pause controller:
+    // Uses real BmwAudioEngine::is_media_playing() PCM activity so thumb-wheel & console mute NEVER drift out of sync!
+    void toggle_media_play_pause(const char* source, int force_pause /* -1=auto toggle, 1=pause, 0=play */) {
         const uint64_t now = mono_ms();
-        if (last_mute_toggle_ms > 0 && (now - last_mute_toggle_ms) < 450ULL && car_muted == muted) {
+        const bool streaming = cbs.is_streaming && cbs.is_streaming();
+        if (!streaming || !cbs.on_hard_key) return;
+
+        bool want_pause = false;
+        if (force_pause >= 0) {
+            want_pause = (force_pause != 0);
+        } else if (media_toggle_override_until_ms > 0 && now < media_toggle_override_until_ms) {
+            // Rapid double-press within 1.5s before PCM stops/starts -> invert our previous target
+            want_pause = !media_toggle_target_paused;
+        } else if (cbs.is_media_playing) {
+            want_pause = cbs.is_media_playing();
+        } else {
+            want_pause = !mfl_media_paused;
+        }
+
+        mfl_media_paused               = want_pause;
+        media_toggle_target_paused     = want_pause;
+        media_toggle_override_until_ms = now + 1500ULL;
+
+        const int key = want_pause ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
+        std::printf("[BMW-MEDIA] %s -> %s (%d)\n",
+                    source, want_pause ? "PAUSE (CLKEY_MEDIA_STOP)" : "PLAY (CLKEY_MEDIA_START)", key);
+        cbs.on_hard_key(key);
+    }
+
+    void trigger_mute_pause(bool muted, const char* source, bool from_button = false) {
+        const uint64_t now = mono_ms();
+        // 600ms deduplication window so console button (15/0C / 0xC01) and AudioMaster (0x20) NEVER fight each other!
+        if (last_mute_toggle_ms > 0 && (now - last_mute_toggle_ms) < 600ULL) {
+            if (!from_button) {
+                car_muted = muted; // Still sync authoritative amp mute state silently
+            }
             return;
         }
-        car_muted           = muted;
-        mfl_media_paused    = muted;
         last_mute_toggle_ms = now;
-        const bool streaming = cbs.is_streaming && cbs.is_streaming();
-        if (streaming && cbs.on_hard_key) {
-            const int key = muted ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
-            std::printf("[BMW-MUTE] %s -> %s (%d)\n",
-                        source, muted ? "MUTED -> CLKEY_MEDIA_STOP" : "UNMUTED -> CLKEY_MEDIA_START", key);
-            cbs.on_hard_key(key);
+        if (from_button) {
+            // Physical mute button press: trust ground-truth music playback state so it NEVER needs 2 presses!
+            toggle_media_play_pause(source, -1);
+            car_muted = mfl_media_paused;
+        } else {
+            car_muted = muted;
+            toggle_media_play_pause(source, muted ? 1 : 0);
         }
     }
 
@@ -1569,7 +1613,7 @@ struct BmwInputManager::Impl {
     //    Call History NEVER skips CarLife+ tracks!
     // 3) Center console Volume-Knob Mute press (15/0C panel or 0xC01 press byte): toggles CLKEY_MEDIA_STOP/START
     //    deduplicated against AudioMaster (0x20) Mute so pressing the volume knob pauses & resumes music!
-    void handle_mfl_extra(uint8_t inst, uint16_t fkt, const uint8_t* d, size_t n, bool /*visible*/, bool streaming) {
+    void handle_mfl_extra(uint8_t inst, uint16_t fkt, const uint8_t* d, size_t n, bool visible, bool streaming) {
         if (!d || n == 0) return;
         const uint8_t v = d[0];
         if (fkt == 0x401U || fkt == 0x501U || fkt == 0x502U) return; // steering vol / periodic noise
@@ -1647,55 +1691,54 @@ struct BmwInputManager::Impl {
                     inst, fkt, static_cast<unsigned>(n),
                     d[0], n > 1 ? d[1] : 0, n > 2 ? d[2] : 0, n > 3 ? d[3] : 0);
 
-        if (!had_prev) return; // Ignore initial boot/subscribe state snapshots
-
         auto any_nonzero = [](const uint8_t* b, uint8_t l) -> bool {
             for (uint8_t i = 0; i < l; ++i) if (b[i] != 0) return true;
             return false;
         };
-        const bool was_nz = any_nonzero(prev_b, prev_len);
+        const bool was_nz = had_prev ? any_nonzero(prev_b, prev_len) : false;
         const bool now_nz = any_nonzero(d, clen);
 
-        // 2) Thumb-wheel PRESS (0xC31)
+        // 2) Thumb-wheel PRESS (0xC31) — fire even on very first press after boot (!had_prev && v != 0)!
         if (fkt == 0xC31U) {
-            if (v != 0) {
+            if (v != 0 && (!had_prev || prev_b[0] == 0)) {
                 if (mfl_cluster_list_until_ms > 0 && now < mfl_cluster_list_until_ms) {
                     // Driver confirmed a contact/item in BMW's cluster list -> shorten guard to 2s, do NOT toggle music!
                     mfl_cluster_list_until_ms = now + 2000ULL;
                     std::printf("[BMW-MFL] Thumb wheel PRESS while cluster list active -> hands-off\n");
                     return;
                 }
-                if (streaming && a2i_owned && cbs.on_hard_key) {
-                    mfl_media_paused = !mfl_media_paused;
-                    const int key = mfl_media_paused ? CLKEY_MEDIA_STOP : CLKEY_MEDIA_START;
-                    std::printf("[BMW-MFL] Thumb wheel PRESS (A2I mode) -> %s (%d)\n",
-                                mfl_media_paused ? "CLKEY_MEDIA_STOP" : "CLKEY_MEDIA_START", key);
-                    cbs.on_hard_key(key);
+                if (streaming && (a2i_owned || visible) && cbs.on_hard_key) {
+                    toggle_media_play_pause("Thumb wheel PRESS (0xC31)", -1);
                 }
             }
             return;
         }
 
         // 3) Center console Volume knob (fkt 0xC01): d[2]==1/2 is vol down/up; d[2]>=3 is mute/power push!
+        //    Check prev_b[2] < 3 (NOT == 0) so pressing mute right after adjusting volume ALWAYS triggers!
         if (fkt == 0xC01U) {
-            if (n >= 3 && d[2] >= 0x03U && (prev_len < 3 || prev_b[2] == 0)) {
-                trigger_mute_pause(!car_muted, "Console volume knob push (0xC01)");
+            if (n >= 3 && d[2] >= 0x03U && (!had_prev || prev_len < 3 || prev_b[2] < 0x03U)) {
+                trigger_mute_pause(!car_muted, "Console volume knob push (0xC01)", true);
             }
             return;
         }
 
-        // 4) Center console Audio Panel (15/0C) mute / power button press (excluding 0xC02 favs & 0xC07 skip)
+        // 4) Center console Audio Panel (15/0C) mute / power button press (fire even on first press!)
         if (inst == 0x0CU) {
             if (!was_nz && now_nz && (fkt == 0xC03U || fkt == 0xC04U || fkt == 0xC05U ||
                                       fkt == 0xC06U || fkt == 0xC08U || fkt == 0x402U || fkt == 0x513U)) {
-                trigger_mute_pause(!car_muted, "Console panel mute button (15/0C)");
+                trigger_mute_pause(!car_muted, "Console panel mute button (15/0C)", true);
             }
             return;
         }
 
-        // 5) Steering wheel (15/01, 15/02): ANY other button press (Dial 0x510 / 0x503 / 0x504 / 0x513..0x516 /
-        //    0xC32 / MODE) opens a BMW instrument-cluster list (Call History / Source) -> suspend thumb-wheel skip!
-        if ((inst == 0x01U || inst == 0x02U) && !was_nz && now_nz) {
+        if (!had_prev) return; // Ignore initial boot/subscribe state snapshots for non-push signals
+
+        // 5) Steering wheel (15/01, 15/02): Telephone / Dial / Mode buttons open BMW's cluster list ->
+        //    suspend thumb-wheel skip for 8s ONLY for real Dial/List fkts (never unrelated cruise/LIM frames!)
+        if ((inst == 0x01U || inst == 0x02U) && !was_nz && now_nz &&
+            (fkt == 0x510U || fkt == 0x503U || fkt == 0x504U || fkt == 0x50AU ||
+             fkt == 0x513U || fkt == 0x514U || fkt == 0x515U || fkt == 0x516U || fkt == 0xC32U)) {
             mfl_cluster_list_until_ms = now + 8000ULL;
             std::printf("[BMW-MFL] Steering Dial/List button pressed (15/%02X fkt=0x%03X) -> suspending thumb-wheel skip for 8s\n",
                         inst, fkt);
@@ -1933,7 +1976,7 @@ struct BmwInputManager::Impl {
         if (fkt == hud6wa::kFktSwitchVisibility) {
             if (payload.size() < 4 || !hud6wa::is_allowed_handle(hud6wa::rd_be16(payload.data() + 2))) return;
         }
-        if (hud_queue.size() >= 64U) {
+        if (hud_queue.size() >= 128U) {
             // Keep queue bounded if KOMBI stops replying
             hud_queue.pop_front();
         }
@@ -2108,8 +2151,12 @@ struct BmwInputManager::Impl {
                 std::printf("[BMW-6WA] ResultAck OK: fkt=0x%03X h=%u len=%u\n", fkt, h, static_cast<unsigned>(n));
             }
             should_drain = !hud_queue.empty();
+            bool flush_dirty = (!should_drain && hud_in_flight.empty() && hud_dirty &&
+                                (hud_nav_active || hud_last_frame_ms == 0 || (now - hud_last_frame_ms) >= 400ULL));
+            if (flush_dirty) hud_dirty = false;
             pthread_mutex_unlock(&hud_mu);
             if (should_drain) drain_hud_queue();
+            else if (flush_dirty) refresh_cluster_display();
             return;
         }
 
@@ -2370,6 +2417,16 @@ struct BmwInputManager::Impl {
             return;
         }
 
+        // STRICT SINGLE-FRAME DOUBLE-BUFFER GATE:
+        // Never enqueue a new vector frame while the previous frame is still drawing on MOST!
+        // Prevents BufA/BufB race & queue truncation that caused garbled overlapping 7-segment digits.
+        if (!hud_queue.empty() || !hud_in_flight.empty()) {
+            hud_dirty = true;
+            pthread_mutex_unlock(&hud_mu);
+            return;
+        }
+
+        const uint64_t now_draw = mono_ms();
         if (scene_changed) {
             const uint16_t shown  = hud_visible_buf;
             const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
@@ -2377,21 +2434,32 @@ struct BmwInputManager::Impl {
                 nav_on, hud_nav_turn, assist_on, hud_assist_speed,
                 hud_car_speed_kmh, temp_c, has_temp, hud_canvas_w, hud_canvas_h);
 
-            enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), false);
+            // Step 1: Clear hidden buffer cleanly and wait for KOMBI ResultAck before adding polygons!
+            enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), true);
+            bool wait_clear = true;
             int cur_color = -1;
             for (size_t i = 0; i < polys.size(); ++i) {
                 if (static_cast<int>(polys[i].color) != cur_color) {
                     cur_color = static_cast<int>(polys[i].color);
                     enqueue_hud_call_locked(hud6wa::kFktSetFillColor,
-                                            hud6wa::pl_handle_u8(hidden, polys[i].color), false);
+                                            hud6wa::pl_handle_u8(hidden, polys[i].color), wait_clear);
+                    wait_clear = false;
                 }
                 enqueue_hud_call_locked(hud6wa::kFktAddPolygon,
-                                        hud6wa::pl_add_polygon(hidden, static_cast<uint16_t>(i), polys[i].pts), false);
+                                        hud6wa::pl_add_polygon(hidden, static_cast<uint16_t>(i), polys[i].pts),
+                                        wait_clear);
+                wait_clear = false;
             }
-            enqueue_hud_call_locked(hud6wa::kFktSwitchVisibility, hud6wa::pl_switch_visibility(shown, hidden), false);
-            enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(shown), false);
-            hud_visible_buf    = hidden;
-            hud_last_scene_sig = scene_sig;
+            // Step 2: Wait for ALL AddPolygon(hidden) replies BEFORE atomically swapping hidden onto screen!
+            enqueue_hud_call_locked(hud6wa::kFktSwitchVisibility,
+                                    hud6wa::pl_switch_visibility(shown, hidden), true);
+            // Step 3: Wait for SwitchVisibility BEFORE clearing the now-hidden old buffer!
+            enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems,
+                                    hud6wa::pl_remove_all(shown), true);
+            hud_visible_buf     = hidden;
+            hud_last_scene_sig  = scene_sig;
+            hud_last_frame_ms   = now_draw;
+            hud_speed_redraw_ms = now_draw;
         }
 
         bool need_text_barrier = false;
@@ -2597,6 +2665,11 @@ struct BmwInputManager::Impl {
             need_refresh   = true;
         }
         has_pending = (!hud_queue.empty() || !hud_in_flight.empty());
+        if (!has_pending && hud_dirty &&
+            (hud_nav_active || hud_last_frame_ms == 0 || (now - hud_last_frame_ms) >= 400ULL)) {
+            hud_dirty    = false;
+            need_refresh = true;
+        }
         pthread_mutex_unlock(&hud_mu);
         if (need_refresh) {
             refresh_cluster_display();

@@ -16,6 +16,8 @@ struct BmwInputCallbacks {
     std::function<bool()> is_streaming;
     // True when CarLife+ owns A2I Entertainment audio (0x1d0); false when native BMW Bluetooth AVRCP owns cluster list
     std::function<bool()> is_a2i_audio_active;
+    // Ground-truth playback state: true while audible CarLife+ MEDIA PCM is actively playing
+    std::function<bool()> is_media_playing;
 
     // Multi-touch event in physical panel pixels (0..panel_w-1, 0..panel_h-1)
     // motion_action uses Android MotionEvent action codes:
