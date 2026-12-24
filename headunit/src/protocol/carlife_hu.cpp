@@ -1093,21 +1093,15 @@ struct CarlifeHuServer::Impl {
     }
 
     void send_data_subscribe_handshake(const char* why) {
-        // Baidu CarLife / OPPO Car+ mobile data subscription (0x18043 -> 0x10044 -> 0x18045):
-        //   moduleID=0: Turn-by-Turn Navigation HUD (0x10030 CarlifeNaviNextTurnInfo)
-        //   moduleID=1: Navi Assistant / Speed Camera (0x10047)
-        //   moduleID=2: Media / Navi variant (0x10035/0x10036)
-        //   moduleID=8: Cruise / EDOG Speed Camera (0x10047 in cruise mode)
+        // Subscribe across ALL CarLife+ mobile info moduleIDs (0..8) so OPPO Car+ pushes every
+        // HUD navigation, assistant/speed-camera (0x10047), traffic, media & cruise EDOG feed it supports!
         std::vector<int> mods;
-        mods.push_back(0);
-        mods.push_back(1);
-        mods.push_back(2);
-        mods.push_back(8);
+        for (int m = 0; m <= 8; ++m) mods.push_back(m);
         std::vector<uint8_t> payload = build_subscribe_list(mods);
-        send_cmd_reply(kMsgDataSubscribe, payload, "CARLIFE_DATA_SUBSCRIBE(0,1,2,8)");
+        send_cmd_reply(kMsgDataSubscribe, payload, "CARLIFE_DATA_SUBSCRIBE(0..8)");
         ::usleep(25000);
-        send_cmd_reply(kMsgDataSubStart, payload, "CARLIFE_DATA_SUBSCRIBE_START(0,1,2,8)");
-        std::printf("[CARLIFE-SUB] Requested HUD Nav(0)+Assist(1)+Media(2)+CruiseEDOG(8) (%s)\n", why);
+        send_cmd_reply(kMsgDataSubStart, payload, "CARLIFE_DATA_SUBSCRIBE_START(0..8)");
+        std::printf("[CARLIFE-SUB] Requested all mobile info modules 0..8 (%s)\n", why);
     }
 
     void handle_car_data_subscribe_req(const std::vector<uint8_t>& body) {
@@ -1312,6 +1306,17 @@ struct CarlifeHuServer::Impl {
     void handle_data_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
         if (msg_id == kRxNaviNextTurn || msg_id == kRxNaviTurnLegacy) {
             parse_and_emit_nav_turn(msg_id, body);
+            return;
+        }
+        if (msg_id == kRxNaviAssistant) {
+            parse_and_emit_navi_assist(msg_id, body);
+            return;
+        }
+        if (msg_id == kRxNaviInfo) {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::printf("[CARLIFE-DATA] 0x1003b NAVI_INFO (%uB) pb=%s\n",
+                        static_cast<unsigned>(plain.size()),
+                        pb_debug_dump(plain.data(), plain.size()).c_str());
             return;
         }
         if (msg_id == kRxNaviStopLegacy) {

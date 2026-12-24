@@ -1236,8 +1236,23 @@ struct BmwInputManager::Impl {
 
     void handle_most_gps_raw(const uint8_t* d, size_t n) {
         if (!d || n < 8) return;
-        if (n >= 16) {
-            int16_t h10 = static_cast<int16_t>((static_cast<uint16_t>(d[14]) << 8) | d[15]);
+            if (n >= 13) {
+                int16_t spd_cm_s = static_cast<int16_t>((static_cast<uint16_t>(d[11]) << 8) | d[12]);
+                if (spd_cm_s >= 0 && spd_cm_s < 10000) {
+                    int gps_kmh = (static_cast<int>(spd_cm_s) * 36 + 500) / 1000;
+                    // Fallback speed if MOST 05/00 0x621 hasn't arrived yet
+                    bool need_spd_refresh = false;
+                    pthread_mutex_lock(&hud_mu);
+                    if (hud_car_speed_kmh < 0) {
+                        hud_car_speed_kmh = gps_kmh;
+                        if (hud_enabled && hud_streaming && !hud_nav_active) need_spd_refresh = true;
+                    }
+                    pthread_mutex_unlock(&hud_mu);
+                    if (need_spd_refresh) refresh_cluster_display();
+                }
+            }
+            if (n >= 16) {
+                int16_t h10 = static_cast<int16_t>((static_cast<uint16_t>(d[14]) << 8) | d[15]);
             if (h10 != -1 && h10 != 0x7FFF && static_cast<uint16_t>(h10) != 0xFFFFU) {
                 // Fallback 10m-resolution altitude if CD/01 0x203 hasn't supplied 1m altitude yet
                 pthread_mutex_lock(&hud_mu);
@@ -1338,6 +1353,11 @@ struct BmwInputManager::Impl {
             uint16_t raw = (static_cast<uint16_t>(d[0]) << 8) | d[1];
             if (raw != 0xFFFFU) {
                 int32_t kmh = static_cast<int32_t>((static_cast<uint32_t>(raw) + 32U) / 64U);
+                static uint32_t s_speed_logs = 0;
+                if (s_speed_logs < 6U) {
+                    ++s_speed_logs;
+                    std::printf("[BMW-SPEED] MOST 05/00 fkt 0x621: raw=%u -> %d km/h\n", raw, static_cast<int>(kmh));
+                }
                 // Update live 6WA digital speedometer (max ~3 Hz) & CarLife+ speed feed (max ~2 Hz)
                 bool cruise_speed_refresh = false;
                 pthread_mutex_lock(&hud_mu);
@@ -2171,8 +2191,7 @@ struct BmwInputManager::Impl {
             else                   std::snprintf(fuel_tag, sizeof(fuel_tag), "F%d%%", hud_fuel_pct);
         }
         if (hud_fuel_range_km > 0) {
-            if (hud_allow_unicode) std::snprintf(range_tag, sizeof(range_tag), "续航%dkm", hud_fuel_range_km);
-            else                   std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
+            std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
         }
         if (hud_battery_pct >= 0 && hud_battery_pct <= 100) {
             if (hud_allow_unicode) std::snprintf(batt_tag, sizeof(batt_tag), "电%d%%", hud_battery_pct);
