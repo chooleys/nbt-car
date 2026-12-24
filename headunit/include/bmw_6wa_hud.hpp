@@ -281,99 +281,91 @@ inline std::vector<Point> make_rect(int x0, int y0, int x1, int y1) {
     return p;
 }
 
-// Compact pure-integer vector digits (0..9, 100x180 cell, max 2 filled polygons per digit -> zero font files)
+// 100% Convex 4-Vertex-Rectangle 7-Segment Vector Digits (0..9):
+// Every stroke is a strict 4-vertex convex rectangle so BMW F30/F35 6WA KOMBI hardware rasterizer
+// NEVER rejects concave or high-vertex polygons! (1..5 quads per digit -> fast MOST draw)
 inline void append_vector_number(int value, int cx, int y0, int digit_h, uint8_t color,
                                  std::vector<ColoredPoly>& out) {
-    struct DigitDef { int n[2]; int16_t xy[2][46]; };
-    static const DigitDef kDigits[10] = {
-        { { 10, 10 }, { // 0
-            { 20,0, 0,20, 0,160, 20,180, 80,180, 64,152, 36,152, 28,144, 28,36, 36,28 },
-            { 20,0, 80,0, 100,20, 100,160, 80,180, 64,152, 72,144, 72,36, 64,28, 36,28 }
-        } },
-        { { 11, 0 }, { // 1
-            { 16,28, 44,0, 72,0, 72,154, 96,154, 96,180, 4,180, 4,154, 44,154, 44,40, 16,68 },
-            { 0 }
-        } },
-        { { 19, 0 }, { // 2
-            { 0,20, 20,0, 76,0, 100,24, 100,76, 76,100, 28,100, 28,152, 80,152, 100,172,
-              100,180, 0,180, 0,96, 24,72, 64,72, 72,64, 72,36, 64,28, 0,28 },
-            { 0 }
-        } },
-        { { 23, 0 }, { // 3
-            { 0,20, 20,0, 76,0, 100,24, 100,64, 82,82, 100,100, 100,156, 76,180, 20,180,
-              0,160, 0,152, 64,152, 72,144, 72,116, 60,104, 28,104, 28,76, 60,76, 72,64,
-              72,36, 64,28, 0,28 },
-            { 0 }
-        } },
-        { { 7, 8 }, { // 4
-            { 0,110, 64,0, 94,0, 94,110, 66,110, 66,50, 34,110 },
-            { 0,110, 100,110, 100,138, 94,138, 94,180, 66,180, 66,138, 0,138 }
-        } },
-        { { 18, 0 }, { // 5
-            { 0,0, 80,0, 100,20, 100,28, 28,28, 28,76, 76,76, 100,100, 100,156, 76,180,
-              0,180, 0,172, 20,152, 64,152, 72,144, 72,112, 64,104, 0,104 },
-            { 0 }
-        } },
-        { { 16, 10 }, { // 6
-            { 0,156, 0,24, 24,0, 80,0, 100,20, 100,28, 36,28, 28,36, 28,76, 76,76,
-              100,100, 72,112, 64,104, 36,104, 28,112, 28,144 },
-            { 0,156, 24,180, 76,180, 100,156, 100,100, 72,112, 72,144, 64,152, 36,152, 28,144 }
-        } },
-        { { 7, 0 }, { // 7
-            { 0,0, 100,0, 100,28, 44,180, 12,180, 68,28, 0,28 },
-            { 0 }
-        } },
-        { { 18, 18 }, { // 8
-            { 20,0, 0,20, 0,70, 20,90, 0,110, 0,160, 20,180, 80,180, 64,152, 36,152,
-              28,144, 28,112, 36,104, 64,76, 36,76, 28,68, 28,36, 36,28 },
-            { 20,0, 80,0, 100,20, 100,70, 80,90, 100,110, 100,160, 80,180, 64,152, 72,144,
-              72,112, 64,104, 36,104, 64,76, 72,68, 72,36, 64,28, 36,28 }
-        } },
-        { { 10, 16 }, { // 9
-            { 0,80, 0,24, 24,0, 76,0, 100,24, 72,36, 64,28, 36,28, 28,36, 28,68 },
-            { 0,80, 24,104, 72,104, 72,144, 64,152, 0,152, 0,160, 20,180, 76,180, 100,156,
-              100,24, 72,36, 72,68, 64,76, 36,76, 28,68 }
-        } },
+    // Bitmask: 0=A(top), 1=B(top-R), 2=C(bot-R), 3=D(bot), 4=E(bot-L), 5=F(top-L), 6=G(mid)
+    static const uint8_t kSegMask[10] = {
+        0x3FU, // 0: A B C D E F
+        0x06U, // 1: B C
+        0x5BU, // 2: A B G E D
+        0x4FU, // 3: A B G C D
+        0x66U, // 4: F G B C
+        0x6DU, // 5: A F G C D
+        0x7DU, // 6: A F E D C G
+        0x07U, // 7: A B C
+        0x7FU, // 8: A B C D E F G
+        0x6FU  // 9: A B C D F G
     };
-    if (digit_h < 8) return;
+    if (digit_h < 10) return;
     if (value < 0) value = 0;
     if (value > 999) value = 999;
+
     int ds[3], cnt = 0;
     do { ds[cnt++] = value % 10; value /= 10; } while (value && cnt < 3);
-    const int dw = (100 * digit_h + 90) / 180;
-    const int gap = (digit_h * 18 + 50) / 100;
+
+    const int dw  = (digit_h * 56 + 50) / 100;
+    int t         = (digit_h * 15 + 50) / 100;
+    if (t < 3) t  = 3;
+    int gap       = (digit_h * 16 + 50) / 100;
+    if (gap < 3) gap = 3;
     const int total_w = cnt * dw + (cnt - 1) * gap;
     int x = cx - total_w / 2;
+    const int y1   = y0 + digit_h;
+    const int ym0  = y0 + (digit_h - t) / 2;
+    const int ym1  = ym0 + t;
+
     for (int i = cnt - 1; i >= 0; --i, x += dw + gap) {
-        const DigitDef& gl = kDigits[ds[i]];
-        for (int p = 0; p < 2 && gl.n[p] > 0; ++p) {
-            ColoredPoly cp;
-            cp.color = color;
-            for (int j = 0; j < gl.n[p]; ++j) {
-                Point pt;
-                pt.x = static_cast<int16_t>(x + (gl.xy[p][2 * j] * digit_h + 90) / 180);
-                pt.y = static_cast<int16_t>(y0 + (gl.xy[p][2 * j + 1] * digit_h + 90) / 180);
-                if (cp.pts.empty() || pt.x != cp.pts.back().x || pt.y != cp.pts.back().y) {
-                    cp.pts.push_back(pt);
-                }
-            }
-            if (cp.pts.size() >= 3) out.push_back(cp);
+        const uint8_t m = kSegMask[ds[i]];
+        const int x0 = x;
+        const int x1 = x + dw;
+
+        // Special centered '1' when it's a single digit or for clean visual spacing
+        if (ds[i] == 1) {
+            int rx0 = (cnt == 1) ? (cx - t / 2) : (x1 - t);
+            out.push_back({color, make_rect(rx0, y0, rx0 + t, y1)});
+            continue;
+        }
+        if (m & 0x01U) out.push_back({color, make_rect(x0, y0, x1, y0 + t)});     // A: top
+        if (m & 0x40U) out.push_back({color, make_rect(x0, ym0, x1, ym1)});       // G: mid
+        if (m & 0x08U) out.push_back({color, make_rect(x0, y1 - t, x1, y1)});     // D: bot
+
+        // Merge full-height vertical sides (E+F or B+C) into 1 quad to halve MOST calls
+        if ((m & 0x30U) == 0x30U) {
+            out.push_back({color, make_rect(x0, y0, x0 + t, y1)});                // E+F: full left
+        } else {
+            if (m & 0x20U) out.push_back({color, make_rect(x0, y0, x0 + t, ym1)}); // F: top-left
+            if (m & 0x10U) out.push_back({color, make_rect(x0, ym0, x0 + t, y1)}); // E: bot-left
+        }
+        if ((m & 0x06U) == 0x06U) {
+            out.push_back({color, make_rect(x1 - t, y0, x1, y1)});                // B+C: full right
+        } else {
+            if (m & 0x02U) out.push_back({color, make_rect(x1 - t, y0, x1, ym1)}); // B: top-right
+            if (m & 0x04U) out.push_back({color, make_rect(x1 - t, ym0, x1, y1)}); // C: bot-right
         }
     }
 }
 
-// Draw circular Speed-Limit Sign (bright orange outer ring + crisp bright white vector number e.g. 60 / 80 / 120)
+// Draw Speed-Limit Sign using 8 strict 4-vertex convex ring quads (orange) + 4-vertex 7-seg digits (white)
 inline void append_speed_limit_sign(int speed_kmh, int cx, int cy, int radius,
                                     std::vector<ColoredPoly>& out) {
     if (radius < 12) return;
     int ring_t = (radius >= 28) ? 5 : ((radius >= 20) ? 4 : 3);
     int r0 = radius - ring_t;
-    ColoredPoly top_arc = {kHudFillColorOrange, make_band(cx, cy, r0, radius, -90, 90, 10)};
-    ColoredPoly bot_arc = {kHudFillColorOrange, make_band(cx, cy, r0, radius, 90, 270, 10)};
-    out.push_back(top_arc);
-    out.push_back(bot_arc);
+    for (int i = 0; i < 8; ++i) {
+        int a0 = i * 45 - 22;
+        int a1 = a0 + 45;
+        std::vector<Point> q;
+        q.push_back(along(cx, cy, a0, radius, 0));
+        q.push_back(along(cx, cy, a1, radius, 0));
+        q.push_back(along(cx, cy, a1, r0, 0));
+        q.push_back(along(cx, cy, a0, r0, 0));
+        out.push_back({kHudFillColorOrange, q});
+    }
     if (speed_kmh > 0) {
-        int dh = (speed_kmh >= 100) ? ((radius * 84) / 100) : ((radius * 108) / 100);
+        int dh = (speed_kmh >= 100) ? ((radius * 72) / 100) : ((radius * 92) / 100);
         if (dh < 10) dh = 10;
         append_vector_number(speed_kmh, cx, cy - dh / 2, dh, kHudFillColorWhite, out);
     }
@@ -568,25 +560,26 @@ inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_tu
             append_speed_limit_sign(camera_speed, 26, 26, 21, out);
         }
     } else {
-        // Mode 2 (Cruise): Large crisp digital vehicle speedometer (NO arrow, NO compass)
+        // Mode 2 (Cruise): Large crisp 4-vertex convex 7-segment digital speedometer (NO arrow, NO compass)
         const int spd = (car_speed_kmh >= 0) ? car_speed_kmh : 0;
         const bool overspeed = (assist_active && camera_speed > 0 && car_speed_kmh > camera_speed);
-        const uint8_t spd_col = overspeed ? kHudFillColorOrange : kHudFillColorWhite;
+        // Factory swatch 4 (white by day / BMW orange by night, car-verified!) -> bright orange 5 on overspeed
+        const uint8_t spd_col = overspeed ? kHudFillColorOrange : kHudFillColorFactory;
 
         if (assist_active && camera_speed > 0) {
-            // Side-by-side: Left = Speed-Limit Sign (orange ring + white digits), Right = Live Speed (orange if overspeed!)
+            // Side-by-side: Left = Speed-Limit Sign, Right = Live Speed (orange if overspeed!)
             if (big_canvas) {
                 append_speed_limit_sign(camera_speed, 40, canvas_h / 2, 34, out);
-                const int dh = (spd >= 100) ? 44 : 58;
+                const int dh = (spd >= 100) ? 40 : 54;
                 append_vector_number(spd, canvas_w - 44, (canvas_h - dh) / 2, dh, spd_col, out);
             } else {
                 append_speed_limit_sign(camera_speed, 28, canvas_h / 2, 22, out);
-                const int dh = (spd >= 100) ? 28 : 38;
+                const int dh = (spd >= 100) ? 26 : 36;
                 append_vector_number(spd, canvas_w - 30, (canvas_h - dh) / 2, dh, spd_col, out);
             }
         } else {
-            // Centered HUGE digital speedometer
-            const int dh = big_canvas ? ((spd >= 100) ? 58 : 74) : ((spd >= 100) ? 38 : 50);
+            // Centered HUGE digital speedometer (strictly inside 176x126 / 126x77 canvas bounds)
+            const int dh = big_canvas ? ((spd >= 100) ? 58 : 72) : ((spd >= 100) ? 38 : 48);
             append_vector_number(spd, cx, (canvas_h - dh) / 2, dh, spd_col, out);
         }
     }

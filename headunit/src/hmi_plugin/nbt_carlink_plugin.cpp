@@ -573,16 +573,16 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "v1.2.0 | %s | %s | Key:%s",
+        std::snprintf(status, sizeof(status), "v1.2.1 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "v1.2.0 | %s | DIRECT-03 Key: %s",
+        std::snprintf(status, sizeof(status), "v1.2.1 | %s | DIRECT-03 Key: %s",
                       running ? "RUNNING" : "IDLE",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "v1.2.0 | %s | Wi-Fi: %s | Key: %s",
+        std::snprintf(status, sizeof(status), "v1.2.1 | %s | Wi-Fi: %s | Key: %s",
                       running ? "RUNNING" : "IDLE",
                       has_ap ? ssid : "uap0/wfd0",
                       has_ap ? pass : "(see app)");
@@ -591,7 +591,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.2.0-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.2.1-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -615,7 +615,7 @@ void read_daemon_version(char* out_ver, size_t cap) {
 void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
     if (quick_seed) {
-        std::snprintf(ver, sizeof(ver), "%s", "1.2.0-id6-universal");
+        std::snprintf(ver, sizeof(ver), "%s", "1.2.1-id6-universal");
     } else {
         read_daemon_version(ver, sizeof(ver));
     }
@@ -627,7 +627,7 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
 
     char line1[128], line2[128], line3[128], line4[128];
     std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
-    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.2.0 | Status: %s",
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.2.1 | Status: %s",
                   streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
     std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
                   has_wfd ? wfd_pass : "(see app)");
