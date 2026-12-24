@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ipc") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.2.2-id6-universal (QNX 6.5.0 armv7 | 6WA-NavRemainDistTime+CruiseSpeedTemp+Fuel+Batt+Alt)\n");
+            std::printf("nbt-carlinkd 1.2.3-id6-universal (QNX 6.5.0 armv7 | 6WA-AtomicDoubleBufSpeedTemp+SyncPlayPause+NavRemain)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.2.2-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.2.3-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
                 cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
                 cfg.auto_start_fullscreen, cfg.auto_day_night);
@@ -523,6 +523,9 @@ int main(int argc, char** argv) {
     };
     input_cbs.is_a2i_audio_active = [&bmw_audio]() -> bool {
         return bmw_audio.is_a2i_route_active();
+    };
+    input_cbs.is_media_playing = [&bmw_audio]() -> bool {
+        return bmw_audio.is_media_playing();
     };
     input_cbs.on_touch_action = [&carlife_hu](int act, int x0, int y0, int x1, int y1) {
         carlife_hu.send_touch_action(act, x0, y0, x1, y1);

@@ -65,6 +65,9 @@ public:
     // False when audio stays on native BMW Bluetooth A2DP/AVRCP (preserving cluster song list)
     bool is_a2i_route_active() const;
 
+    // Ground-truth playback state: true while audible CarLife+ MEDIA PCM is actively streaming
+    bool is_media_playing() const;
+
     // Periodic 1s timer tick (checks VR mic auto-timeout & idle audio route health)
     void on_timer_tick();
 
