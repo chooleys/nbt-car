@@ -1062,7 +1062,7 @@ struct BmwAudioEngine::Impl {
 
             if (g_a2i.out_write(play_handle, buf, size, 0) == 0) {
                 ++play_writes;
-                if (play_writes == 1 || (play_writes % 2000ULL) == 0ULL) {
+                if (play_writes == 1 || (play_writes % 20000ULL) == 0ULL) {
                     std::printf("[BMW-AUDIO] Stream healthy: writes=%llu mediaRing=%u ttsRing=%u duck=%.2f\n",
                                 static_cast<unsigned long long>(play_writes),
                                 static_cast<unsigned>(media_ring.size_frames()),
