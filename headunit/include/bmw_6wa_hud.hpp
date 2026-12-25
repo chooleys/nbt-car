@@ -181,10 +181,10 @@ inline std::vector<uint8_t> pl_set_text(uint16_t h, const std::string& utf8, boo
 
         bool keep = false;
         if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
-            cp == ' ' || cp == '.' || cp == '-' || cp == '/' || cp == '%') {
+            cp == ' ' || cp == '.' || cp == '-' || cp == '/' || cp == '%' || cp == ':') {
             keep = true;
-        } else if (allow_unicode && cp >= 0x4E00U && cp <= 0x9FFFU) {
-            // Common CJK Unified Ideographs (Chinese road names on CN-spec BMW 6WA)
+        } else if (allow_unicode && ((cp >= 0x4E00U && cp <= 0x9FFFU) || cp == 0x00B0U)) {
+            // Common CJK Unified Ideographs + degree sign '°' (CN-spec BMW 6WA)
             keep = true;
         }
         if (keep) {
@@ -599,13 +599,13 @@ inline Rect fit_glyph_box(int canvas_w, int canvas_h) {
     return r;
 }
 
-// Compose clean 2-mode 6WA scene:
-//   Mode 1 (nav_active): Large OEM-sized main turn arrow (+ optional top-left speed-limit sign)
-//   Mode 2 (cruise):     NO arrow! Large live digital speedometer + ambient temp (°C) directly below speed
-//                        (+ left speed-limit sign when active; speed turns orange when exceeding limit)
+// Compose clean 2-mode 6WA scene (v1.2.4 ultra-fast):
+//   Mode 1 (nav_active): Top-left speed-limit sign (when active) + Large OEM-sized main turn arrow
+//   Mode 2 (cruise):     Speed-ONLY digital speedometer (temperature separated into h2 text for ~4x faster refresh!
+//                        Left speed-limit sign when active; speed turns orange when exceeding limit)
 inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_turn,
                                                 bool assist_active, int32_t camera_speed,
-                                                int car_speed_kmh, int ext_temp_c, bool has_temp,
+                                                int car_speed_kmh,
                                                 int canvas_w, int canvas_h) {
     std::vector<ColoredPoly> out;
     if (canvas_w < 40 || canvas_h < 40) { canvas_w = 126; canvas_h = 77; }
@@ -634,51 +634,28 @@ inline std::vector<ColoredPoly> build_6wa_scene(bool nav_active, int32_t next_tu
             append_speed_limit_sign(camera_speed, 26, 26, 21, out);
         }
     } else {
-        // Mode 2 (Cruise): Large crisp 4-vertex convex 7-segment digital speedometer + ambient temp directly below
+        // Mode 2 (Cruise): Speed-ONLY 4-vertex convex 7-segment digital speedometer (only 1..10 quads/frame!)
+        // Ambient temp is separated into h2 text widget so speed redraws ~4x faster on MOST!
         const int spd = (car_speed_kmh >= 0) ? car_speed_kmh : 0;
         const bool overspeed = (assist_active && camera_speed > 0 && car_speed_kmh > camera_speed);
         // Factory swatch 4 (white by day / BMW orange by night, car-verified!) -> bright orange 5 on overspeed
         const uint8_t spd_col = overspeed ? kHudFillColorOrange : kHudFillColorFactory;
 
         if (assist_active && camera_speed > 0) {
-            // Side-by-side: Left = Speed-Limit Sign, Right = Live Speed (+ ambient temp underneath)
+            // Side-by-side: Left = Speed-Limit Sign, Right = Live Speed
             if (big_canvas) {
-                append_speed_limit_sign(camera_speed, 40, has_temp ? 52 : (canvas_h / 2), 34, out);
-                if (has_temp) {
-                    const int dh = (spd >= 100) ? 38 : 50;
-                    append_vector_number(spd, canvas_w - 44, 16, dh, spd_col, out);
-                    append_vector_temp_c(ext_temp_c, canvas_w - 44, 84, 22, kHudFillColorOrange, out);
-                } else {
-                    const int dh = (spd >= 100) ? 40 : 54;
-                    append_vector_number(spd, canvas_w - 44, (canvas_h - dh) / 2, dh, spd_col, out);
-                }
+                append_speed_limit_sign(camera_speed, 40, canvas_h / 2, 34, out);
+                const int dh = (spd >= 100) ? 42 : 56;
+                append_vector_number(spd, canvas_w - 44, (canvas_h - dh) / 2, dh, spd_col, out);
             } else {
                 append_speed_limit_sign(camera_speed, 28, canvas_h / 2, 22, out);
-                if (has_temp) {
-                    const int dh = (spd >= 100) ? 24 : 32;
-                    append_vector_number(spd, canvas_w - 30, 8, dh, spd_col, out);
-                    append_vector_temp_c(ext_temp_c, canvas_w - 30, 48, 16, kHudFillColorOrange, out);
-                } else {
-                    const int dh = (spd >= 100) ? 26 : 36;
-                    append_vector_number(spd, canvas_w - 30, (canvas_h - dh) / 2, dh, spd_col, out);
-                }
+                const int dh = (spd >= 100) ? 26 : 36;
+                append_vector_number(spd, canvas_w - 30, (canvas_h - dh) / 2, dh, spd_col, out);
             }
         } else {
-            // Centered HUGE digital speedometer + ambient temp (°C) directly below speed
-            if (has_temp) {
-                if (big_canvas) {
-                    const int dh = (spd >= 100) ? 50 : 62;
-                    append_vector_number(spd, cx, 10, dh, spd_col, out);
-                    append_vector_temp_c(ext_temp_c, cx, 86, 26, kHudFillColorOrange, out);
-                } else {
-                    const int dh = (spd >= 100) ? 32 : 40;
-                    append_vector_number(spd, cx, 5, dh, spd_col, out);
-                    append_vector_temp_c(ext_temp_c, cx, 52, 18, kHudFillColorOrange, out);
-                }
-            } else {
-                const int dh = big_canvas ? ((spd >= 100) ? 58 : 72) : ((spd >= 100) ? 38 : 48);
-                append_vector_number(spd, cx, (canvas_h - dh) / 2, dh, spd_col, out);
-            }
+            // Centered HUGE digital speedometer (4..10 convex quads -> blazing fast MOST update!)
+            const int dh = big_canvas ? ((spd >= 100) ? 58 : 74) : ((spd >= 100) ? 38 : 48);
+            append_vector_number(spd, cx, (canvas_h - dh) / 2, dh, spd_col, out);
         }
     }
     return out;

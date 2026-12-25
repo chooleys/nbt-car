@@ -513,8 +513,10 @@ struct BmwInputManager::Impl {
     int               hud_canvas_w;
     int               hud_canvas_h;
     bool              hud_size_queried;
-    bool              hud_allow_unicode;     // Auto-falls back to ASCII if 6WA rejects CJK text
-    uint64_t          hud_last_scene_sig;    // Deduplicates polygon redraws when vector graphics unchanged
+    bool              hud_allow_unicode;      // Auto-falls back to ASCII if 6WA rejects CJK text on h2
+    bool              hud_allow_unicode_dist; // Auto-falls back to ASCII if 6WA rejects CJK '续' on h3
+    bool              hud_buf_clean[2];       // Tracks whether BufA(h5)/BufB(h6) is already cleared (skips redundant RemoveAllItems)
+    uint64_t          hud_last_scene_sig;     // Deduplicates polygon redraws when vector graphics unchanged
     std::string       hud_last_dist_num;
     std::string       hud_last_dist_unit;
     std::string       hud_last_street;
@@ -641,6 +643,7 @@ struct BmwInputManager::Impl {
           hud_canvas_h(77),
           hud_size_queried(false),
           hud_allow_unicode(true),
+          hud_allow_unicode_dist(true),
           hud_last_scene_sig(0),
           hud_enabled(c.hud_6wa_enable != 0),
           hud_streaming(false),
@@ -708,6 +711,8 @@ struct BmwInputManager::Impl {
         std::memset(slot_down, 0, sizeof(slot_down));
         std::memset(ccs_slot_down, 0, sizeof(ccs_slot_down));
         std::memset(hud_recent, 0, sizeof(hud_recent));
+        hud_buf_clean[0] = false;
+        hud_buf_clean[1] = false;
         pthread_mutex_init(&dsi_send_mu, nullptr);
         pthread_mutex_init(&hud_mu, nullptr);
     }
@@ -1375,7 +1380,7 @@ struct BmwInputManager::Impl {
                     ++s_speed_logs;
                     std::printf("[BMW-SPEED] MOST 05/00 fkt 0x621: raw=%u -> %d km/h\n", raw, static_cast<int>(kmh));
                 }
-                // Update live 6WA digital speedometer (strict single-frame serialization prevents garbled digits!)
+                // Update live 6WA digital speedometer (~4x faster: 60ms gate + strict single-frame serialization!)
                 bool cruise_speed_refresh = false;
                 pthread_mutex_lock(&hud_mu);
                 if (hud_car_speed_kmh != kmh) {
@@ -1383,7 +1388,7 @@ struct BmwInputManager::Impl {
                     if (hud_enabled && hud_streaming && !hud_nav_active) {
                         hud_dirty = true;
                         if (hud_queue.empty() && hud_in_flight.empty() &&
-                            (hud_speed_redraw_ms == 0 || (now - hud_speed_redraw_ms) >= 450ULL)) {
+                            (hud_speed_redraw_ms == 0 || (now - hud_speed_redraw_ms) >= 60ULL)) {
                             hud_speed_redraw_ms  = now;
                             hud_dirty            = false;
                             cruise_speed_refresh = true;
@@ -2144,7 +2149,17 @@ struct BmwInputManager::Impl {
                 if (fkt == hud6wa::kFktTextareaSetText && h == hud6wa::kHandleStreet && hud_allow_unicode) {
                     hud_allow_unicode = false;
                     hud_last_street.clear();
+                    hud_dirty = true;
                     std::printf("[BMW-6WA] Cluster rejected Unicode street on h2 -> falling back to ASCII\n");
+                } else if (fkt == hud6wa::kFktTextareaSetText && h == hud6wa::kHandleDistance && hud_allow_unicode_dist) {
+                    hud_allow_unicode_dist = false;
+                    hud_last_dist_num.clear();
+                    hud_dirty = true;
+                    std::printf("[BMW-6WA] Cluster rejected Unicode prefix on h3 -> falling back to numeric ASCII\n");
+                } else if (fkt == hud6wa::kFktRemoveAllItems || fkt == hud6wa::kFktAddPolygon ||
+                           fkt == hud6wa::kFktSwitchVisibility) {
+                    hud_buf_clean[0] = false;
+                    hud_buf_clean[1] = false;
                 }
             } else if (op == 0x0DU && hud_acks_logged < 8U) {
                 ++hud_acks_logged;
@@ -2152,7 +2167,7 @@ struct BmwInputManager::Impl {
             }
             should_drain = !hud_queue.empty();
             bool flush_dirty = (!should_drain && hud_in_flight.empty() && hud_dirty &&
-                                (hud_nav_active || hud_last_frame_ms == 0 || (now - hud_last_frame_ms) >= 400ULL));
+                                (hud_nav_active || hud_last_frame_ms == 0 || (now - hud_last_frame_ms) >= 60ULL));
             if (flush_dirty) hud_dirty = false;
             pthread_mutex_unlock(&hud_mu);
             if (should_drain) drain_hud_queue();
@@ -2177,6 +2192,8 @@ struct BmwInputManager::Impl {
             }
             hud_factory_nav     = true;
             hud_panel_on        = false;
+            hud_buf_clean[0]    = false;
+            hud_buf_clean[1]    = false;
             hud_factory_last_ms = now;
             hud_queue.clear();
             hud_in_flight.clear();
@@ -2253,11 +2270,42 @@ struct BmwInputManager::Impl {
             }
             if (!res.empty()) res += " ";
             res += tb;
+
+            // Compute ETA clock (HH:MM). BMW CN-spec QNX runs UTC with TZ unset -> apply UTC+8 when TZ is unset!
+            std::time_t now_ts = std::time(nullptr);
+            if (now_ts > 1000000000L) {
+                std::time_t eta_ts = now_ts + static_cast<std::time_t>(time_s);
+                struct tm eta_tm;
+                std::memset(&eta_tm, 0, sizeof(eta_tm));
+                if (std::getenv("TZ") != nullptr) {
+                    ::localtime_r(&eta_ts, &eta_tm);
+                } else {
+                    eta_ts += 8 * 3600; // Beijing / CST (UTC+8) on QNX hu-omap
+                    ::gmtime_r(&eta_ts, &eta_tm);
+                }
+                char eb[12];
+                std::snprintf(eb, sizeof(eb), "%02d:%02d", eta_tm.tm_hour, eta_tm.tm_min);
+                if (!res.empty()) res += " ";
+                res += eb;
+            }
         }
         return res;
     }
 
-    // Unified 2-mode 6WA renderer (Mode 1=Navigation, Mode 2=Cruise)
+    static size_t utf8_char_count(const std::string& s) {
+        size_t i = 0, cnt = 0;
+        const size_t n = s.size();
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            size_t k = (c < 0x80U) ? 1U : ((c & 0xE0U) == 0xC0U) ? 2U : ((c & 0xF0U) == 0xE0U) ? 3U : 4U;
+            if (i + k > n) break;
+            i += k;
+            ++cnt;
+        }
+        return cnt;
+    }
+
+    // Unified 2-mode 6WA renderer (v1.2.4: Mode 1=Navigation Plan-A, Mode 2=Ultra-Fast Cruise)
     void refresh_cluster_display() {
         bool need_clear = false;
         bool need_drain = false;
@@ -2288,18 +2336,24 @@ struct BmwInputManager::Impl {
         const bool assist_on = hud_assist_active && (hud_assist_speed > 0 || hud_assist_dist_m > 0);
         const int  mode      = nav_on ? 1 : 2; // Strictly 2 modes: 1=Nav, 2=Cruise
 
-        // Build clean, balanced text strings for h2 (street/status), h3 (big number), h4 (unit)
+        // Prepare clean vehicle status tags (Fuel % removed per user request; Range moved to h3/h4 as 续[xxx]km;
+        // Exterior Temperature separated from canvas into h2 for ~4x faster speedometer updates!)
         std::string dist_num, dist_unit, line2;
-        char fuel_tag[28] = "";
+        char temp_tag[20]  = "";
         char range_tag[28] = "";
-        char batt_tag[24] = "";
-        char alt_tag[24] = "";
-        if (hud_fuel_pct >= 0) {
-            if (hud_allow_unicode) std::snprintf(fuel_tag, sizeof(fuel_tag), "油%d%%", hud_fuel_pct);
-            else                   std::snprintf(fuel_tag, sizeof(fuel_tag), "F%d%%", hud_fuel_pct);
+        char batt_tag[24]  = "";
+        char alt_tag[24]   = "";
+        const bool has_temp = (hud_ext_temp_x10 >= -400 && hud_ext_temp_x10 <= 850);
+        if (has_temp) {
+            const int temp_c = (hud_ext_temp_x10 >= 0)
+                ? ((hud_ext_temp_x10 + 5) / 10)
+                : (-((-hud_ext_temp_x10 + 5) / 10));
+            if (hud_allow_unicode) std::snprintf(temp_tag, sizeof(temp_tag), "%d°C", temp_c);
+            else                   std::snprintf(temp_tag, sizeof(temp_tag), "%dC", temp_c);
         }
         if (hud_fuel_range_km > 0) {
-            std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
+            if (hud_allow_unicode) std::snprintf(range_tag, sizeof(range_tag), "续%dkm", hud_fuel_range_km);
+            else                   std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
         }
         if (hud_battery_pct >= 0 && hud_battery_pct <= 100) {
             if (hud_allow_unicode) std::snprintf(batt_tag, sizeof(batt_tag), "电%d%%", hud_battery_pct);
@@ -2311,41 +2365,34 @@ struct BmwInputManager::Impl {
         }
 
         if (mode == 1) {
-            // Mode 1 (Navigation): h3/h4 = next-turn distance, h2 = [限速] <路名> <剩余里程 剩余时间> (or 油%)
+            // Mode 1 (Navigation - Plan A):
+            //   Canvas (h5/h6): Top-left Speed-Limit Sign + Large Main Turn Arrow
+            //   h3/h4:          Next-turn remaining distance (e.g. "350 m" / "1.2 km")
+            //   h2:             Road name + Destination remaining distance + Remaining time + ETA (HH:MM)
             hud6wa::format_distance(hud_nav_dist_m, &dist_num, &dist_unit);
-            std::string cam_prefix;
-            if (assist_on && hud_assist_speed > 0) {
-                char cb[40];
-                if (hud_assist_dist_m > 0) {
-                    std::snprintf(cb, sizeof(cb), hud_allow_unicode ? "限%d %dm " : "L%d %dm ",
-                                  static_cast<int>(hud_assist_speed), static_cast<int>(hud_assist_dist_m));
-                } else {
-                    std::snprintf(cb, sizeof(cb), hud_allow_unicode ? "限%d " : "L%d ",
-                                  static_cast<int>(hud_assist_speed));
-                }
-                cam_prefix = cb;
-            }
             std::string trip_remain = format_trip_remain(hud_nav_total_m, hud_nav_time_s, hud_allow_unicode);
             if (!trip_remain.empty()) {
                 if (!hud_nav_road.empty()) {
-                    size_t road_cap = cam_prefix.empty() ? 8U : 5U;
-                    line2 = cam_prefix + utf8_truncate_chars(hud_nav_road, road_cap) + " " + trip_remain;
+                    const size_t trip_chars = utf8_char_count(trip_remain);
+                    size_t road_cap = (trip_chars + 2U < 28U) ? (28U - trip_chars - 1U) : 4U;
+                    if (road_cap > 9U) road_cap = 9U;
+                    line2 = utf8_truncate_chars(hud_nav_road, road_cap) + " " + trip_remain;
                 } else {
-                    line2 = cam_prefix + trip_remain;
-                    if (fuel_tag[0] && cam_prefix.empty()) { line2 += " "; line2 += fuel_tag; }
+                    line2 = trip_remain;
                 }
             } else if (!hud_nav_road.empty()) {
-                line2 = cam_prefix + hud_nav_road;
-                if (fuel_tag[0]) { line2 += " "; line2 += fuel_tag; }
-            } else if (!cam_prefix.empty()) {
-                line2 = cam_prefix + fuel_tag;
-            } else if (fuel_tag[0]) {
-                line2 = fuel_tag;
+                line2 = utf8_truncate_chars(hud_nav_road, 24U);
+            } else if (assist_on && hud_assist_speed > 0) {
+                line2 = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
+            } else if (temp_tag[0]) {
+                line2 = temp_tag;
             }
         } else {
-            // Mode 2 (Cruise): Canvas = Big Digital Speed (+ Speed-Limit Sign, orange if overspeed)
-            //   h3/h4 = Fuel % (or camera remaining distance when camera active)
-            //   h2    = 续航<XXX>km + 电<XX>% + 海拔<XXX>m (auto-omits unavailable items, NO "巡航" text)
+            // Mode 2 (Cruise):
+            //   Canvas (h5/h6): Speed-ONLY huge 7-seg speedometer (+ left Speed-Limit Sign when active) -> ~4x faster!
+            //   h3/h4:          "续[xxx] km" (Fuel % removed; auto-falls back to "[xxx] km" if h3 rejects CJK)
+            //                   (or camera countdown distance if speed-camera distance active)
+            //   h2:             "22°C 电78% 海拔420m" (Temperature separated out of canvas!)
             auto append_part = [](std::string& dst, const char* part) {
                 if (!part || !part[0]) return;
                 if (!dst.empty()) dst += " ";
@@ -2357,52 +2404,49 @@ struct BmwInputManager::Impl {
                     std::string al = assist_type_label(hud_assist_type, 0, hud_allow_unicode);
                     append_part(line2, al.c_str());
                 }
-                append_part(line2, fuel_tag);
+                append_part(line2, temp_tag);
                 append_part(line2, range_tag);
                 append_part(line2, batt_tag);
                 if (line2.empty()) {
                     std::string al = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
                     append_part(line2, al.c_str());
                 }
-            } else if (hud_fuel_pct >= 0) {
-                char fb[16];
-                std::snprintf(fb, sizeof(fb), "%d", hud_fuel_pct);
-                dist_num  = fb;
-                dist_unit = "%";
-                append_part(line2, range_tag);
+            } else if (hud_fuel_range_km > 0) {
+                char rb[24];
+                if (hud_allow_unicode_dist) {
+                    std::snprintf(rb, sizeof(rb), "续%d", hud_fuel_range_km);
+                } else {
+                    std::snprintf(rb, sizeof(rb), "%d", hud_fuel_range_km);
+                }
+                dist_num  = rb;
+                dist_unit = "km";
+                append_part(line2, temp_tag);
                 append_part(line2, batt_tag);
                 append_part(line2, alt_tag);
-                if (line2.empty()) {
-                    line2 = hud_allow_unicode ? "油箱余量" : "FUEL";
-                }
             } else if (hud_altitude_m >= -500 && hud_altitude_m <= 9000) {
                 char ab[16];
                 std::snprintf(ab, sizeof(ab), "%d", hud_altitude_m);
                 dist_num  = ab;
                 dist_unit = "m";
-                append_part(line2, range_tag);
+                append_part(line2, temp_tag);
                 append_part(line2, batt_tag);
             } else {
                 dist_num  = "";
                 dist_unit = "";
-                append_part(line2, range_tag);
+                append_part(line2, temp_tag);
                 append_part(line2, batt_tag);
             }
         }
 
         // Compute compact scene signature so polygons redraw ONLY when vector artwork actually changes
+        // (Temperature is now in h2 text, NOT in scene_sig -> temp changes never redraw vector canvas!)
         const int spd_sig  = (mode == 2) ? ((hud_car_speed_kmh >= 0) ? hud_car_speed_kmh : 0) : 0;
-        const bool has_temp = (mode == 2 && hud_ext_temp_x10 >= -400 && hud_ext_temp_x10 <= 850);
-        const int temp_c    = has_temp
-            ? ((hud_ext_temp_x10 >= 0) ? ((hud_ext_temp_x10 + 5) / 10) : (-((-hud_ext_temp_x10 + 5) / 10)))
-            : 0;
         uint64_t scene_sig = 1469598103934665603ULL;
         auto mix = [&scene_sig](uint64_t v) { scene_sig = (scene_sig ^ v) * 1099511628211ULL; };
         mix(static_cast<uint64_t>(mode));
         mix(static_cast<uint64_t>(mode == 1 ? hud_nav_turn : 0));
         mix(static_cast<uint64_t>(assist_on ? hud_assist_speed : 0));
         mix(static_cast<uint64_t>(spd_sig));
-        mix(static_cast<uint64_t>(has_temp ? (temp_c + 100) : 999));
         mix(static_cast<uint64_t>(hud_canvas_w));
         mix(static_cast<uint64_t>(hud_canvas_h));
 
@@ -2428,15 +2472,21 @@ struct BmwInputManager::Impl {
 
         const uint64_t now_draw = mono_ms();
         if (scene_changed) {
-            const uint16_t shown  = hud_visible_buf;
-            const uint16_t hidden = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
+            const uint16_t shown      = hud_visible_buf;
+            const uint16_t hidden     = (shown == hud6wa::kHandleBufB) ? hud6wa::kHandleBufA : hud6wa::kHandleBufB;
+            const int      shown_idx  = (shown == hud6wa::kHandleBufB) ? 1 : 0;
+            const int      hidden_idx = (hidden == hud6wa::kHandleBufB) ? 1 : 0;
             const auto polys = hud6wa::build_6wa_scene(
                 nav_on, hud_nav_turn, assist_on, hud_assist_speed,
-                hud_car_speed_kmh, temp_c, has_temp, hud_canvas_w, hud_canvas_h);
+                hud_car_speed_kmh, hud_canvas_w, hud_canvas_h);
 
-            // Step 1: Clear hidden buffer cleanly and wait for KOMBI ResultAck before adding polygons!
-            enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), true);
-            bool wait_clear = true;
+            // Step 1: Only clear hidden buffer if not ALREADY cleared at end of previous frame!
+            // Skipping redundant RemoveAllItems saves 1 full serial MOST round-trip on every speed update!
+            bool wait_clear = false;
+            if (!hud_buf_clean[hidden_idx]) {
+                enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems, hud6wa::pl_remove_all(hidden), true);
+                wait_clear = true;
+            }
             int cur_color = -1;
             for (size_t i = 0; i < polys.size(); ++i) {
                 if (static_cast<int>(polys[i].color) != cur_color) {
@@ -2453,13 +2503,15 @@ struct BmwInputManager::Impl {
             // Step 2: Wait for ALL AddPolygon(hidden) replies BEFORE atomically swapping hidden onto screen!
             enqueue_hud_call_locked(hud6wa::kFktSwitchVisibility,
                                     hud6wa::pl_switch_visibility(shown, hidden), true);
-            // Step 3: Wait for SwitchVisibility BEFORE clearing the now-hidden old buffer!
+            // Step 3: Wait for SwitchVisibility BEFORE clearing the now-hidden old buffer (so next frame starts clean!)
             enqueue_hud_call_locked(hud6wa::kFktRemoveAllItems,
                                     hud6wa::pl_remove_all(shown), true);
-            hud_visible_buf     = hidden;
-            hud_last_scene_sig  = scene_sig;
-            hud_last_frame_ms   = now_draw;
-            hud_speed_redraw_ms = now_draw;
+            hud_buf_clean[hidden_idx] = false;
+            hud_buf_clean[shown_idx]  = true;
+            hud_visible_buf           = hidden;
+            hud_last_scene_sig        = scene_sig;
+            hud_last_frame_ms         = now_draw;
+            hud_speed_redraw_ms       = now_draw;
         }
 
         bool need_text_barrier = false;
@@ -2470,24 +2522,21 @@ struct BmwInputManager::Impl {
             enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleUnit, true), false);
             hud_panel_on      = true;
             need_text_barrier = true;
-            std::printf("[BMW-6WA] Cluster ON (mode=%d node=0x%04X buf=%dx%d '%s' %s %s fuel=%d%%)\n",
+            std::printf("[BMW-6WA] Cluster ON (mode=%d node=0x%04X buf=%dx%d '%s' %s %s range=%dkm)\n",
                         mode, hud_host_addr, hud_canvas_w, hud_canvas_h, line2.c_str(),
-                        dist_num.c_str(), dist_unit.c_str(), hud_fuel_pct);
-        } else if (scene_changed) {
-            enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, true), false);
-            need_text_barrier = true;
+                        dist_num.c_str(), dist_unit.c_str(), hud_fuel_range_km);
         }
 
         if (road_changed) {
             enqueue_hud_call_locked(hud6wa::kFktTextareaSetText,
-                                    hud6wa::pl_set_text(hud6wa::kHandleStreet, line2, hud_allow_unicode, 24),
+                                    hud6wa::pl_set_text(hud6wa::kHandleStreet, line2, hud_allow_unicode, 28),
                                     need_text_barrier);
             need_text_barrier = false;
             hud_last_street   = line2;
         }
         if (num_changed) {
             enqueue_hud_call_locked(hud6wa::kFktTextareaSetText,
-                                    hud6wa::pl_set_text(hud6wa::kHandleDistance, dist_num, false, 8),
+                                    hud6wa::pl_set_text(hud6wa::kHandleDistance, dist_num, hud_allow_unicode_dist, 8),
                                     need_text_barrier);
             need_text_barrier = false;
             hud_last_dist_num = dist_num;
@@ -2632,6 +2681,8 @@ struct BmwInputManager::Impl {
         enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleUnit, false), false);
         enqueue_hud_call_locked(hud6wa::kFktSetVisibility, hud6wa::pl_set_visibility(hud6wa::kHandleFrame, false), true);
         hud_panel_on       = false;
+        hud_buf_clean[0]   = false;
+        hud_buf_clean[1]   = false;
         hud_visible_buf    = hud6wa::kHandleBufB;
         hud_last_scene_sig = 0;
         hud_last_dist_num.clear();
@@ -2666,7 +2717,7 @@ struct BmwInputManager::Impl {
         }
         has_pending = (!hud_queue.empty() || !hud_in_flight.empty());
         if (!has_pending && hud_dirty &&
-            (hud_nav_active || hud_last_frame_ms == 0 || (now - hud_last_frame_ms) >= 400ULL)) {
+            (hud_nav_active || hud_last_frame_ms == 0 || (now - hud_last_frame_ms) >= 80ULL)) {
             hud_dirty    = false;
             need_refresh = true;
         }
