@@ -1623,6 +1623,21 @@ bool MmrVideoSink::probe_mmr(std::string* out_report) {
 }
 
 bool MmrVideoSink::probe_mdev(uint32_t width, uint32_t height, uint32_t fps, std::string* out_report) {
+    // NEVER steal/destroy the active IVA-HD context while live CarLife+ streaming is running!
+    FILE* ov = std::fopen(kShmemOverlayFile, "r");
+    if (ov) {
+        char state[32] = "";
+        if (std::fgets(state, sizeof(state), ov) != nullptr &&
+            std::strncmp(state, "STREAMING", 9) == 0) {
+            std::fclose(ov);
+            if (out_report) {
+                *out_report = "OK (live CarLife+ streaming active; skipped destructive mdev probe)";
+            }
+            return true;
+        }
+        std::fclose(ov);
+    }
+
     Impl probe;
     std::string err;
     bool ok = probe.open_pipeline(width, height, width, height, fps, true, false, &err);

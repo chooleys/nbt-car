@@ -29,7 +29,7 @@ ZH_CN = """100000=中文 (简体)
 14=打开 CarLife+
 15=开机自动启动
 16=关于
-17=NBT-CarLink v1.2.4: 宝马 ID6 原生 CarLife+ 无线全屏互联\\n巡航车速 4 倍提速（温度分离至右侧文字区）、续航移至大字位「续xxxkm」、导航新增到达时间 ETA 与左上角限速标
+17=NBT-CarLink v1.2.5: 宝马 ID6 原生 CarLife+ 无线全屏互联\\n巡航续航「续xxxkm」改用精致小字位显示、修复诊断抢断投屏硬解通道、新增导航与限速原始协议快照诊断
 23=设置
 24=开机自动启动并全屏
 25=虚拟光标模式 (无触屏备用)
@@ -53,7 +53,7 @@ EN_US = """100000=English (US)
 14=Open CarLife+
 15=Start automatically
 16=About
-17=NBT-CarLink v1.2.4: Native Wireless CarLife+ for BMW ID5/ID6\\n4x faster 6WA cruise speedometer (temp moved to h2), range on h3/h4, nav ETA clock & top-left speed-limit badge
+17=NBT-CarLink v1.2.5: Native Wireless CarLife+ for BMW ID5/ID6\\nSmaller h2 range text in cruise, non-destructive mdev diag probe, live nav/speed-limit protocol snapshot
 23=Settings
 24=Auto start & fullscreen
 25=Virtual Cursor Mode

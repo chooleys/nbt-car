@@ -687,6 +687,13 @@ struct CarlifeHuServer::Impl {
     uint32_t            speed_tx_logged;
     uint32_t            unclassified_cmd_logged;
     uint32_t            unclassified_data_logged;
+    uint32_t            nav_pb_logged;
+    uint32_t            assist_pb_logged;
+    std::string         diag_sub_summary;
+    std::string         diag_nav_summary;
+    std::string         diag_navi_info_summary;
+    std::string         diag_assist_summary;
+    std::string         diag_uncl_summary;
     std::vector<uint8_t> aes_key;
     uint64_t            video_chunks;
     uint32_t            panel_w;
@@ -731,6 +738,8 @@ struct CarlifeHuServer::Impl {
           speed_tx_logged(0),
           unclassified_cmd_logged(0),
           unclassified_data_logged(0),
+          nav_pb_logged(0),
+          assist_pb_logged(0),
           video_chunks(0),
           panel_w(c.width > 0 ? c.width : 1280),
           panel_h(c.height > 0 ? c.height : 480),
@@ -1022,6 +1031,19 @@ struct CarlifeHuServer::Impl {
         return std::string("2.0;") + hex_preview(rnd, sizeof(rnd), sizeof(rnd));
     }
 
+    void write_nav_diag_snapshot() {
+        FILE* fp = std::fopen("/dev/shmem/nbt-carlink-nav-diag", "w");
+        if (!fp) return;
+        std::fprintf(fp, "SUB=[%s]\n", diag_sub_summary.empty() ? "none" : diag_sub_summary.c_str());
+        std::fprintf(fp, "NAV=[%s]\n", diag_nav_summary.empty() ? "none" : diag_nav_summary.c_str());
+        std::fprintf(fp, "NAVI_INFO=[%s]\n", diag_navi_info_summary.empty() ? "none" : diag_navi_info_summary.c_str());
+        std::fprintf(fp, "ASSIST=[%s]\n", diag_assist_summary.empty() ? "none" : diag_assist_summary.c_str());
+        if (!diag_uncl_summary.empty()) {
+            std::fprintf(fp, "UNCL=[%s]\n", diag_uncl_summary.c_str());
+        }
+        std::fclose(fp);
+    }
+
     static std::string pb_debug_dump(const uint8_t* data, size_t len) {
         if (!data || len == 0) return "{}";
         std::string out = "{";
@@ -1215,9 +1237,19 @@ struct CarlifeHuServer::Impl {
         if (info.action == 3 || (info.remain_dist_m <= 0 && info.camera_speed <= 0 && info.assistant_type <= 0)) {
             info.active = false;
         }
-        std::printf("[CARLIFE-ASSIST] 0x%x action=%d type=%d sign=%d speed=%dkm/h remain=%dm/%dm active=%d\n",
-                    msg_id, info.action, info.assistant_type, info.traffic_sign_type,
-                    info.camera_speed, info.remain_dist_m, info.total_dist_m, info.active ? 1 : 0);
+        std::string pb_raw = pb_debug_dump(plain.data(), plain.size());
+        diag_assist_summary = pb_raw;
+        write_nav_diag_snapshot();
+        if (assist_pb_logged < 8U) {
+            ++assist_pb_logged;
+            std::printf("[CARLIFE-ASSIST] 0x%x action=%d type=%d sign=%d speed=%dkm/h remain=%dm/%dm active=%d pb=%s\n",
+                        msg_id, info.action, info.assistant_type, info.traffic_sign_type,
+                        info.camera_speed, info.remain_dist_m, info.total_dist_m, info.active ? 1 : 0, pb_raw.c_str());
+        } else {
+            std::printf("[CARLIFE-ASSIST] 0x%x action=%d type=%d sign=%d speed=%dkm/h remain=%dm/%dm active=%d\n",
+                        msg_id, info.action, info.assistant_type, info.traffic_sign_type,
+                        info.camera_speed, info.remain_dist_m, info.total_dist_m, info.active ? 1 : 0);
+        }
         if (parsed_any && cbs.on_navi_assist_info) {
             cbs.on_navi_assist_info(info);
         }
@@ -1284,10 +1316,21 @@ struct CarlifeHuServer::Impl {
             }
         }
         nav_packet_seen = true;
-        std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm time=%ds road='%s' icon=%uB (%s)\n",
-                    msg_id, info.action, info.next_turn, info.remain_dist_m, info.total_dist_m,
-                    info.remain_time_s, info.road_name.c_str(), static_cast<unsigned>(icon_bytes),
-                    parsed_any ? "OK" : "empty");
+        std::string pb_raw = pb_debug_dump(plain.data(), plain.size());
+        diag_nav_summary = pb_raw;
+        write_nav_diag_snapshot();
+        if (nav_pb_logged < 8U) {
+            ++nav_pb_logged;
+            std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm time=%ds road='%s' icon=%uB pb=%s\n",
+                        msg_id, info.action, info.next_turn, info.remain_dist_m, info.total_dist_m,
+                        info.remain_time_s, info.road_name.c_str(), static_cast<unsigned>(icon_bytes),
+                        pb_raw.c_str());
+        } else {
+            std::printf("[CARLIFE-NAV] 0x%x action=%d nextTurn=%d remain=%dm total=%dm time=%ds road='%s' icon=%uB (%s)\n",
+                        msg_id, info.action, info.next_turn, info.remain_dist_m, info.total_dist_m,
+                        info.remain_time_s, info.road_name.c_str(), static_cast<unsigned>(icon_bytes),
+                        parsed_any ? "OK" : "empty");
+        }
         if (parsed_any && cbs.on_nav_turn_info) {
             cbs.on_nav_turn_info(info);
         }
@@ -1318,9 +1361,11 @@ struct CarlifeHuServer::Impl {
         }
         if (msg_id == kRxNaviInfo) {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::string pb_raw = pb_debug_dump(plain.data(), plain.size());
+            diag_navi_info_summary = pb_raw;
+            write_nav_diag_snapshot();
             std::printf("[CARLIFE-DATA] 0x1003b NAVI_INFO (%uB) pb=%s\n",
-                        static_cast<unsigned>(plain.size()),
-                        pb_debug_dump(plain.data(), plain.size()).c_str());
+                        static_cast<unsigned>(plain.size()), pb_raw.c_str());
             return;
         }
         if (msg_id == kRxNaviStopLegacy) {
@@ -1330,14 +1375,19 @@ struct CarlifeHuServer::Impl {
         if (unclassified_data_logged < 30U) {
             ++unclassified_data_logged;
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::string pb_raw = pb_debug_dump(plain.data(), plain.size());
+            char ub[160];
+            std::snprintf(ub, sizeof(ub), "DATA:0x%x(%uB)%s", msg_id, static_cast<unsigned>(plain.size()), pb_raw.c_str());
+            diag_uncl_summary = ub;
+            write_nav_diag_snapshot();
             std::printf("[CARLIFE-DATA] RX 0x%x (%uB->%uB) pb=%s\n",
                         msg_id, static_cast<unsigned>(body.size()), static_cast<unsigned>(plain.size()),
-                        pb_debug_dump(plain.data(), plain.size()).c_str());
+                        pb_raw.c_str());
         }
     }
 
     void handle_cmd_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
-        if (msg_id != 0x10036U) { // Suppress high-rate 1Hz music progress ticks
+        if (msg_id != 0x10035U && msg_id != 0x10036U) { // Suppress high-rate music progress & album art spam
             std::printf("[CARLIFE-CMD] RX 0x%x (%uB) head=%s\n",
                         msg_id, static_cast<unsigned>(body.size()),
                         hex_preview(body.data(), body.size(), 16).c_str());
@@ -1421,6 +1471,8 @@ struct CarlifeHuServer::Impl {
                 }
             }
             std::printf("[CARLIFE-SUB] 0x10044 DATA_SUBSCRIBE_DONE: [%s]\n", desc.c_str());
+            diag_sub_summary = desc;
+            write_nav_diag_snapshot();
             if (!supported.empty()) {
                 std::vector<uint8_t> start_pl = build_subscribe_list(supported);
                 send_cmd_reply(kMsgDataSubStart, start_pl, "CARLIFE_DATA_SUBSCRIBE_START(confirmed)");
@@ -1460,9 +1512,11 @@ struct CarlifeHuServer::Impl {
 
         case kRxNaviInfo: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            std::string pb_raw = pb_debug_dump(plain.data(), plain.size());
+            diag_navi_info_summary = pb_raw;
+            write_nav_diag_snapshot();
             std::printf("[CARLIFE-NAV] 0x1003b NAVI_INFO (%uB) pb=%s\n",
-                        static_cast<unsigned>(plain.size()),
-                        pb_debug_dump(plain.data(), plain.size()).c_str());
+                        static_cast<unsigned>(plain.size()), pb_raw.c_str());
             break;
         }
 
@@ -1740,9 +1794,14 @@ struct CarlifeHuServer::Impl {
             if (unclassified_cmd_logged < 40U) {
                 ++unclassified_cmd_logged;
                 std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+                std::string pb_raw = pb_debug_dump(plain.data(), plain.size());
+                char ub[160];
+                std::snprintf(ub, sizeof(ub), "CMD:0x%x(%uB)%s", msg_id, static_cast<unsigned>(plain.size()), pb_raw.c_str());
+                diag_uncl_summary = ub;
+                write_nav_diag_snapshot();
                 std::printf("[CARLIFE-CMD] Unclassified 0x%x (%uB->%uB) pb=%s\n",
                             msg_id, static_cast<unsigned>(body.size()), static_cast<unsigned>(plain.size()),
-                            pb_debug_dump(plain.data(), plain.size()).c_str());
+                            pb_raw.c_str());
             }
             break;
         }
@@ -1792,7 +1851,7 @@ struct CarlifeHuServer::Impl {
 #endif
 
         video_chunks++;
-        if (video_chunks <= 5 || (video_chunks % 300) == 0) {
+        if (video_chunks <= 3 || (video_chunks % 3000) == 0) {
             std::printf("[CARLIFE-VID] chunk #%llu len=%uB head=%s idr=%d\n",
                         static_cast<unsigned long long>(video_chunks),
                         static_cast<unsigned>(len),
@@ -2063,6 +2122,13 @@ struct CarlifeHuServer::Impl {
         speed_tx_logged    = 0;
         unclassified_cmd_logged  = 0;
         unclassified_data_logged = 0;
+        nav_pb_logged            = 0;
+        assist_pb_logged         = 0;
+        diag_sub_summary.clear();
+        diag_nav_summary.clear();
+        diag_navi_info_summary.clear();
+        diag_assist_summary.clear();
+        diag_uncl_summary.clear();
         aes_key.clear();
         pthread_mutex_unlock(&crypto_mu);
         handshake_done     = false;
@@ -2698,6 +2764,24 @@ bool CarlifeHuServer::self_test_crypto(std::string* out_report) {
         *out_report = ok
             ? ("RSA-2048 X.509(b64=" + std::to_string(tester.rsa_pub_b64.size()) + ") + AES-128-ECB/PKCS5 OK")
             : "AES-128-ECB roundtrip failed";
+    }
+    // Emit live CarLife+ Nav/Assist & 6WA diagnostic snapshots so App diagnostic button surfaces them automatically!
+    const char* const diag_files[2] = {
+        "/dev/shmem/nbt-carlink-nav-diag",
+        "/dev/shmem/nbt-carlink-6wa-diag"
+    };
+    for (int fi = 0; fi < 2; ++fi) {
+        FILE* df = std::fopen(diag_files[fi], "r");
+        if (!df) continue;
+        char line[320];
+        while (std::fgets(line, sizeof(line), df) != nullptr) {
+            size_t l = std::strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+            if (l > 0) {
+                std::printf("CARLIFE_CRYPTO_DIAG: %s\n", line);
+            }
+        }
+        std::fclose(df);
     }
     return ok;
 #else
