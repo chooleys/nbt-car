@@ -1741,16 +1741,15 @@ struct BmwInputManager::Impl {
             return;
         }
 
-        if (!had_prev) return; // Ignore initial boot/subscribe state snapshots for non-push signals
-
         // 5) Steering wheel (15/01, 15/02): Telephone / Dial / Mode buttons open BMW's cluster list ->
-        //    suspend thumb-wheel skip for 8s ONLY for real Dial/List fkts (never unrelated cruise/LIM frames!)
-        if ((inst == 0x01U || inst == 0x02U) && !was_nz && now_nz &&
-            (fkt == 0x510U || fkt == 0x503U || fkt == 0x504U || fkt == 0x50AU ||
-             fkt == 0x513U || fkt == 0x514U || fkt == 0x515U || fkt == 0x516U || fkt == 0xC32U)) {
-            mfl_cluster_list_until_ms = now + 8000ULL;
-            std::printf("[BMW-MFL] Steering Dial/List button pressed (15/%02X fkt=0x%03X) -> suspending thumb-wheel skip for 8s\n",
-                        inst, fkt);
+        //    suspend thumb-wheel skip for 10s so scrolling Call History NEVER skips CarLife+ tracks!
+        //    Fire on BOTH first press (!had_prev && now_nz) and subsequent presses (!was_nz && now_nz),
+        //    matching any clean momentary button press (n <= 2, value 1..3) so F35 Dial/TEL fkt is NEVER missed!
+        if ((inst == 0x01U || inst == 0x02U) && now_nz && (!had_prev || !was_nz) &&
+            n <= 2U && v >= 0x01U && v <= 0x03U) {
+            mfl_cluster_list_until_ms = now + 10000ULL;
+            std::printf("[BMW-MFL] Steering Dial/List button pressed (15/%02X fkt=0x%03X v=%u) -> suspending thumb-wheel skip for 10s\n",
+                        inst, fkt, v);
         }
     }
 
@@ -2359,8 +2358,7 @@ struct BmwInputManager::Impl {
             else                   std::snprintf(temp_tag, sizeof(temp_tag), "%dC", temp_c);
         }
         if (hud_fuel_range_km > 0) {
-            if (hud_allow_unicode) std::snprintf(range_tag, sizeof(range_tag), "续%dkm", hud_fuel_range_km);
-            else                   std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
+            std::snprintf(range_tag, sizeof(range_tag), "%dkm", hud_fuel_range_km);
         }
         if (hud_battery_pct >= 0 && hud_battery_pct <= 100) {
             if (hud_allow_unicode) std::snprintf(batt_tag, sizeof(batt_tag), "电%d%%", hud_battery_pct);
@@ -2373,11 +2371,17 @@ struct BmwInputManager::Impl {
 
         if (mode == 1) {
             // Mode 1 (Navigation - Plan A):
-            //   Canvas (h5/h6): Top-left Speed-Limit Sign + Large Main Turn Arrow
+            //   Canvas (h5/h6): Top-left Speed-Limit Sign (when provided) + Large Main Turn Arrow
             //   h3/h4:          Next-turn remaining distance (e.g. "350 m" / "1.2 km")
-            //   h2:             Road name + Destination remaining distance + Remaining time + ETA (HH:MM)
+            //   h2:             Road name + Destination remaining distance/time/ETA (only if phone provides real
+            //                   trip totals distinct from next-turn distance; OPPO Car+ currently mirrors next-turn
+            //                   into field 4 and omits field 7, so show road name + vehicle temp/range cleanly!)
             hud6wa::format_distance(hud_nav_dist_m, &dist_num, &dist_unit);
-            std::string trip_remain = format_trip_remain(hud_nav_total_m, hud_nav_time_s, hud_allow_unicode);
+            const bool has_real_trip = (hud_nav_time_s > 0) ||
+                                       (hud_nav_total_m > 0 && hud_nav_total_m > hud_nav_dist_m + 100);
+            std::string trip_remain = has_real_trip
+                ? format_trip_remain(hud_nav_total_m, hud_nav_time_s, hud_allow_unicode)
+                : std::string();
             if (!trip_remain.empty()) {
                 if (!hud_nav_road.empty()) {
                     const size_t trip_chars = utf8_char_count(trip_remain);
@@ -2388,7 +2392,9 @@ struct BmwInputManager::Impl {
                     line2 = trip_remain;
                 }
             } else if (!hud_nav_road.empty()) {
-                line2 = utf8_truncate_chars(hud_nav_road, 24U);
+                line2 = utf8_truncate_chars(hud_nav_road, 16U);
+                if (temp_tag[0])  { line2 += " "; line2 += temp_tag; }
+                if (range_tag[0]) { line2 += " "; line2 += range_tag; }
             } else if (assist_on && hud_assist_speed > 0) {
                 line2 = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
             } else if (temp_tag[0]) {
@@ -2397,9 +2403,9 @@ struct BmwInputManager::Impl {
         } else {
             // Mode 2 (Cruise):
             //   Canvas (h5/h6): Speed-ONLY huge 7-seg speedometer (+ left Speed-Limit Sign when active) -> ~4x faster!
-            //   h3/h4 (giant):  HIDDEN in normal cruise so 续[xxx]km is NOT rendered in oversized giant font!
-            //                   (Only shown when speed-camera countdown distance is active, e.g. "300 m")
-            //   h2 (small):     "续243km 5°C 电81% 海拔420m" (smaller crisp uniform font!)
+            //   h3/h4 (giant):  Pure numeric range e.g. "243 km" (NO "续" character -> clean OEM alignment!)
+            //                   (or camera countdown distance if speed-camera distance active)
+            //   h2 (small):     "5°C 电74% 海拔520m" (temperature separated from canvas!)
             auto append_part = [](std::string& dst, const char* part) {
                 if (!part || !part[0]) return;
                 if (!dst.empty()) dst += " ";
@@ -2418,10 +2424,17 @@ struct BmwInputManager::Impl {
                     std::string al = assist_type_label(hud_assist_type, hud_assist_speed, hud_allow_unicode);
                     append_part(line2, al.c_str());
                 }
+            } else if (hud_fuel_range_km > 0) {
+                char rb[16];
+                std::snprintf(rb, sizeof(rb), "%d", hud_fuel_range_km);
+                dist_num  = rb;
+                dist_unit = "km";
+                append_part(line2, temp_tag);
+                append_part(line2, batt_tag);
+                append_part(line2, alt_tag);
             } else {
                 dist_num  = "";
                 dist_unit = "";
-                append_part(line2, range_tag);
                 append_part(line2, temp_tag);
                 append_part(line2, batt_tag);
                 append_part(line2, alt_tag);
