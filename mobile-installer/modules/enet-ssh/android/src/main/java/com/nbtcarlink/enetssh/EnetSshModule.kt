@@ -193,6 +193,15 @@ class EnetSshModule : Module() {
       }
     }
 
+    AsyncFunction("fetchGitHubReleasesForRepo") { repoSlug: String ->
+      try {
+        val ctx = requireContext()
+        return@AsyncFunction GitHubPackageManager.fetchReleases(ctx, repoSlug)
+      } catch (e: Exception) {
+        throw CodedException("ERR_GITHUB_RELEASES", e.message ?: e.toString(), e)
+      }
+    }
+
     AsyncFunction("downloadGitHubReleaseAsset") {
       tagName: String,
       releaseName: String,
@@ -206,6 +215,35 @@ class EnetSshModule : Module() {
       } catch (e: Exception) {
         throw CodedException("ERR_GITHUB_DOWNLOAD", e.message ?: e.toString(), e)
       }
+    }
+
+    AsyncFunction("downloadGitHubReleaseAssetForRepo") {
+      repoSlug: String,
+      tagName: String,
+      releaseName: String,
+      assetName: String,
+      browserDownloadUrl: String ->
+      try {
+        val ctx = requireContext()
+        return@AsyncFunction GitHubPackageManager.downloadReleaseAsset(
+          ctx, tagName, releaseName, assetName, browserDownloadUrl, repoSlug
+        )
+      } catch (e: Exception) {
+        throw CodedException("ERR_GITHUB_DOWNLOAD", e.message ?: e.toString(), e)
+      }
+    }
+
+    AsyncFunction("getAppPrefsJson") { key: String ->
+      val ctx = requireContext()
+      val prefs = ctx.getSharedPreferences("nbt_deployer_prefs", Context.MODE_PRIVATE)
+      return@AsyncFunction prefs.getString(key, "") ?: ""
+    }
+
+    AsyncFunction("setAppPrefsJson") { key: String, value: String ->
+      val ctx = requireContext()
+      val prefs = ctx.getSharedPreferences("nbt_deployer_prefs", Context.MODE_PRIVATE)
+      prefs.edit().putString(key, value).apply()
+      return@AsyncFunction true
     }
 
     AsyncFunction("listLocalPackages") {
@@ -748,14 +786,19 @@ class EnetSshModule : Module() {
           echo "CL_PLUGIN=$([ -d /opt/hmi/ID5/data/ro/Plugins/NbtCarlink ] && echo present || echo missing)"
           echo "CL_CFG=$([ -f /var/opt/carlink/carlink.ini ] && echo present || echo missing)"
           echo "CARPLAY_INI=$([ -f /var/opt/conn/carplay/carplay.ini ] && echo present || echo missing)"
-          echo "CL_PROC=$(pidin -F '%a %A' 2>/dev/null | grep nbt-carlinkd | head -n 1 || true)"
-          echo "OPT_FREE=$(df -k /opt 2>/dev/null | tail -n 1)"
-          echo "VAR_FREE=$(df -k /var/opt 2>/dev/null | tail -n 1)"
+          echo "CL_PROC=$(pidin -F '%a %A' 2>/dev/null | grep '[n]bt-carlinkd' | sed -n '1p' || true)"
+          echo "PLUGINS=$(p=''; for d in /opt/hmi/ID5/data/ro/Plugins/*; do [ -e "${'$'}d" ] && p="${'$'}p,${'$'}{d##*/}"; done; echo "${'$'}{p#,}")"
+          echo "OPT_FREE=$(df -k /opt 2>/dev/null | sed -n '${'$'}p' || true)"
+          echo "VAR_FREE=$(df -k /var/opt 2>/dev/null | sed -n '${'$'}p' || true)"
         """.trimIndent()
 
         val execRes = runSshCommand(parsed, wrapForHuOmap(innerProbe))
         val stdout = execRes["stdout"] as? String ?: ""
         val kv = parseKeyValueOutput(stdout)
+        val pluginsList = (kv["PLUGINS"] ?: "")
+          .split(",")
+          .map { it.trim() }
+          .filter { it.isNotEmpty() && it != "." && it != ".." }
 
         return@AsyncFunction mapOf(
           "reachable" to true,
@@ -770,6 +813,7 @@ class EnetSshModule : Module() {
           "carlinkPlugin" to (kv["CL_PLUGIN"] == "present"),
           "carlinkConfig" to (kv["CL_CFG"] == "present"),
           "carlinkRunning" to !(kv["CL_PROC"].isNullOrBlank()),
+          "installedPlugins" to pluginsList,
           "optFreeRaw" to (kv["OPT_FREE"] ?: ""),
           "varFreeRaw" to (kv["VAR_FREE"] ?: ""),
           "rawStdout" to stdout,
@@ -1333,8 +1377,21 @@ $delim
     private val connectTimeoutMs: Int
   ) : SocketFactory {
     override fun createSocket(host: String, port: Int): Socket {
-      val socket = route.network.socketFactory.createSocket()
-      socket.bind(InetSocketAddress(route.localIp, 0))
+      // Android 13-15 ColorOS can reject Network.socketFactory.createSocket() with EPERM on tethered/AP Wi-Fi;
+      // fall back cleanly to an IP-bound or default Socket so SSH still connects smoothly!
+      val socket = try {
+        val s = route.network.socketFactory.createSocket()
+        s.bind(InetSocketAddress(route.localIp, 0))
+        s
+      } catch (_: Exception) {
+        try {
+          val s = Socket()
+          s.bind(InetSocketAddress(route.localIp, 0))
+          s
+        } catch (_: Exception) {
+          Socket()
+        }
+      }
       socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
       return socket
     }
