@@ -10,17 +10,18 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * Public GitHub Releases Manager + Persistent Offline Package Cache for chooleys/nbt-car.
+ * Multi-Repository GitHub Releases Manager + Persistent Offline Package Cache.
  *
- * - Zero configuration required: directly queries https://api.github.com/repos/chooleys/nbt-car/releases
- * - Persists downloaded .tar.gz/.tgz head-unit bundles in filesDir/packages/ so users can
- *   pre-download at home over Wi-Fi/5G and flash offline in the car without internet.
+ * - Default repo: chooleys/nbt-car (CarLife+ head-unit daemon & ID6 plugin)
+ * - Supports any public GitHub repo (owner/repo) so the app can pre-download and deploy
+ *   other BMW NBT EVO / QNX head-unit programs offline.
  */
 object GitHubPackageManager {
 
-  const val REPO_SLUG = "chooleys/nbt-car"
+  const val DEFAULT_REPO_SLUG = "chooleys/nbt-car"
+  const val REPO_SLUG = DEFAULT_REPO_SLUG
   private const val PACKAGES_DIR = "packages"
-  private const val USER_AGENT = "NBT-CarLink-Installer/0.9.2"
+  private const val USER_AGENT = "NBT-CarLink-Installer/1.1.0"
   private val REVOKED_TAGS = setOf("v0.9.1")
 
   private fun packagesDir(ctx: Context): File {
@@ -29,20 +30,41 @@ object GitHubPackageManager {
     return dir
   }
 
+  private fun normalizeRepoSlug(repoSlug: String?): String {
+    val clean = (repoSlug ?: "").trim()
+      .removePrefix("https://github.com/")
+      .removePrefix("http://github.com/")
+      .removePrefix("github.com/")
+      .removeSuffix(".git")
+      .trim('/')
+    return if (clean.matches(Regex("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$"))) clean else DEFAULT_REPO_SLUG
+  }
+
   private fun sanitizeTokenForFile(s: String): String {
     return s.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80).ifEmpty { "pkg" }
   }
 
-  private fun targetPackageFile(ctx: Context, tagName: String, assetName: String): File {
+  private fun targetPackageFile(ctx: Context, repoSlug: String, tagName: String, assetName: String): File {
+    val normRepo = normalizeRepoSlug(repoSlug)
     val safeTag = sanitizeTokenForFile(tagName)
     val safeName = sanitizeTokenForFile(assetName)
-    return File(packagesDir(ctx), "${safeTag}__${safeName}")
+    return if (normRepo == DEFAULT_REPO_SLUG) {
+      File(packagesDir(ctx), "${safeTag}__${safeName}")
+    } else {
+      val safeRepo = sanitizeTokenForFile(normRepo.replace("/", "_"))
+      File(packagesDir(ctx), "${safeRepo}__${safeTag}__${safeName}")
+    }
   }
 
   fun listLocalPackages(ctx: Context): List<Map<String, Any?>> {
     val dir = packagesDir(ctx)
     val files = dir.listFiles()?.filter {
-      it.isFile && (it.name.endsWith(".tar.gz", true) || it.name.endsWith(".tgz", true))
+      it.isFile && (
+        it.name.endsWith(".tar.gz", true) ||
+          it.name.endsWith(".tgz", true) ||
+          it.name.endsWith(".zip", true) ||
+          it.name.endsWith(".bin", true)
+      )
     }?.sortedByDescending { it.lastModified() } ?: emptyList()
 
     return files.mapNotNull { file ->
@@ -57,7 +79,8 @@ object GitHubPackageManager {
         JSONObject()
       }
       val tag = meta.optString("tagName", "本地包")
-      if (tag in REVOKED_TAGS || file.name.startsWith("v0.9.1__")) {
+      val repo = normalizeRepoSlug(meta.optString("repoSlug", DEFAULT_REPO_SLUG))
+      if (repo == DEFAULT_REPO_SLUG && (tag in REVOKED_TAGS || file.name.startsWith("v0.9.1__"))) {
         try {
           if (metaFile.exists()) metaFile.delete()
           file.delete()
@@ -70,6 +93,7 @@ object GitHubPackageManager {
         "assetName" to meta.optString("assetName", file.name),
         "tagName" to tag,
         "releaseName" to meta.optString("releaseName", ""),
+        "repoSlug" to repo,
         "size" to file.length(),
         "sha256" to meta.optString("sha256", ""),
         "downloadedAt" to meta.optLong("downloadedAt", file.lastModified())
@@ -88,8 +112,9 @@ object GitHubPackageManager {
     return target.delete()
   }
 
-  fun fetchReleases(ctx: Context): List<Map<String, Any?>> {
-    val url = URL("https://api.github.com/repos/$REPO_SLUG/releases?per_page=20")
+  fun fetchReleases(ctx: Context, repoSlug: String = DEFAULT_REPO_SLUG): List<Map<String, Any?>> {
+    val normRepo = normalizeRepoSlug(repoSlug)
+    val url = URL("https://api.github.com/repos/$normRepo/releases?per_page=20")
     val conn = (url.openConnection() as HttpURLConnection).apply {
       requestMethod = "GET"
       connectTimeout = 15000
@@ -103,6 +128,9 @@ object GitHubPackageManager {
       val code = conn.responseCode
       if (code == 403) {
         throw IllegalStateException("GitHub API 暂时限流（HTTP 403），请稍后再试。")
+      }
+      if (code == 404) {
+        throw IllegalStateException("未找到仓库 $normRepo（HTTP 404），请确认仓库名称正确且为公开仓库。")
       }
       if (code !in 200..299) {
         val errText = try {
@@ -121,7 +149,7 @@ object GitHubPackageManager {
         val rel = arr.getJSONObject(i)
         if (rel.optBoolean("draft", false)) continue
         val tagName = rel.optString("tag_name", "")
-        if (tagName in REVOKED_TAGS) continue
+        if (normRepo == DEFAULT_REPO_SLUG && tagName in REVOKED_TAGS) continue
         val relName = rel.optString("name", "").ifBlank { tagName }
         val publishedAt = rel.optString("published_at", "")
         val notes = rel.optString("body", "").take(400)
@@ -133,7 +161,7 @@ object GitHubPackageManager {
           val a = assetsArr.getJSONObject(j)
           val name = a.optString("name", "")
           if (!name.endsWith(".tar.gz", true) && !name.endsWith(".tgz", true)) continue
-          val localFile = targetPackageFile(ctx, tagName, name)
+          val localFile = targetPackageFile(ctx, normRepo, tagName, name)
           val isDownloaded = localFile.isFile && localFile.length() > 0L
           matchedAssets.add(
             mapOf(
@@ -152,6 +180,7 @@ object GitHubPackageManager {
             mapOf(
               "tagName" to tagName,
               "name" to relName,
+              "repoSlug" to normRepo,
               "publishedAt" to publishedAt,
               "prerelease" to prerelease,
               "notes" to notes,
@@ -171,11 +200,13 @@ object GitHubPackageManager {
     tagName: String,
     releaseName: String,
     assetName: String,
-    browserDownloadUrl: String
+    browserDownloadUrl: String,
+    repoSlug: String = DEFAULT_REPO_SLUG
   ): Map<String, Any?> {
     if (browserDownloadUrl.isBlank()) {
       throw IllegalArgumentException("下载地址为空")
     }
+    val normRepo = normalizeRepoSlug(repoSlug)
 
     var currentUrl = browserDownloadUrl
     var conn: HttpURLConnection? = null
@@ -204,7 +235,7 @@ object GitHubPackageManager {
           throw IllegalStateException("下载车机包失败（HTTP $code）")
         }
 
-        val finalFile = targetPackageFile(ctx, tagName, assetName)
+        val finalFile = targetPackageFile(ctx, normRepo, tagName, assetName)
         val tmpFile = File(finalFile.absolutePath + ".part")
         if (tmpFile.exists()) tmpFile.delete()
 
@@ -248,6 +279,7 @@ object GitHubPackageManager {
           put("tagName", tagName)
           put("releaseName", releaseName)
           put("assetName", assetName)
+          put("repoSlug", normRepo)
           put("size", total)
           put("sha256", shaHex)
           put("downloadedAt", nowMs)
@@ -261,6 +293,7 @@ object GitHubPackageManager {
           "assetName" to assetName,
           "tagName" to tagName,
           "releaseName" to releaseName,
+          "repoSlug" to normRepo,
           "size" to total,
           "sha256" to shaHex,
           "downloadedAt" to nowMs

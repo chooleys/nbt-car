@@ -74,6 +74,7 @@ export interface HeadUnitStatus {
   carlinkPlugin: boolean;
   carlinkConfig: boolean;
   carlinkRunning: boolean;
+  installedPlugins?: string[];
   optFreeRaw: string;
   varFreeRaw: string;
   rawStdout: string;
@@ -171,6 +172,7 @@ export interface GitHubReleaseAsset {
 export interface GitHubReleaseItem {
   tagName: string;
   name: string;
+  repoSlug?: string;
   publishedAt: string;
   prerelease: boolean;
   notes: string;
@@ -183,6 +185,7 @@ export interface LocalCachedPackage {
   assetName: string;
   tagName: string;
   releaseName: string;
+  repoSlug?: string;
   size: number;
   sha256: string;
   downloadedAt: number;
@@ -202,12 +205,22 @@ interface EnetSshNativeModule {
   requestOverlayPermission(): Promise<boolean>;
   requestBatteryExemption(): Promise<boolean>;
   fetchGitHubReleases(): Promise<GitHubReleaseItem[]>;
+  fetchGitHubReleasesForRepo?(repoSlug: string): Promise<GitHubReleaseItem[]>;
   downloadGitHubReleaseAsset(
     tagName: string,
     releaseName: string,
     assetName: string,
     browserDownloadUrl: string
   ): Promise<LocalCachedPackage & { downloaded: boolean }>;
+  downloadGitHubReleaseAssetForRepo?(
+    repoSlug: string,
+    tagName: string,
+    releaseName: string,
+    assetName: string,
+    browserDownloadUrl: string
+  ): Promise<LocalCachedPackage & { downloaded: boolean }>;
+  getAppPrefsJson?(key: string): Promise<string>;
+  setAppPrefsJson?(key: string, value: string): Promise<boolean>;
   listLocalPackages(): Promise<LocalCachedPackage[]>;
   deleteLocalPackage(localPath: string): Promise<boolean>;
   getBundledPayloadInfo(): Promise<BundledPayloadInfo>;
@@ -349,22 +362,53 @@ export function requestBatteryExemption(): Promise<boolean> {
   return ensureModule().requestBatteryExemption();
 }
 
-export function fetchGitHubReleases(): Promise<GitHubReleaseItem[]> {
-  return ensureModule().fetchGitHubReleases();
+export function fetchGitHubReleases(repoSlug?: string): Promise<GitHubReleaseItem[]> {
+  const mod = ensureModule();
+  if (repoSlug && repoSlug.trim() && typeof mod.fetchGitHubReleasesForRepo === 'function') {
+    return mod.fetchGitHubReleasesForRepo(repoSlug.trim());
+  }
+  return mod.fetchGitHubReleases();
 }
 
 export function downloadGitHubReleaseAsset(
   tagName: string,
   releaseName: string,
   assetName: string,
-  browserDownloadUrl: string
+  browserDownloadUrl: string,
+  repoSlug?: string
 ): Promise<LocalCachedPackage & { downloaded: boolean }> {
-  return ensureModule().downloadGitHubReleaseAsset(
+  const mod = ensureModule();
+  if (repoSlug && repoSlug.trim() && typeof mod.downloadGitHubReleaseAssetForRepo === 'function') {
+    return mod.downloadGitHubReleaseAssetForRepo(
+      repoSlug.trim(),
+      tagName,
+      releaseName,
+      assetName,
+      browserDownloadUrl
+    );
+  }
+  return mod.downloadGitHubReleaseAsset(
     tagName,
     releaseName,
     assetName,
     browserDownloadUrl
   );
+}
+
+export async function getAppPrefsJson(key: string): Promise<string> {
+  const mod = ensureModule();
+  if (typeof mod.getAppPrefsJson === 'function') {
+    return mod.getAppPrefsJson(key);
+  }
+  return '';
+}
+
+export async function setAppPrefsJson(key: string, value: string): Promise<boolean> {
+  const mod = ensureModule();
+  if (typeof mod.setAppPrefsJson === 'function') {
+    return mod.setAppPrefsJson(key, value);
+  }
+  return false;
 }
 
 export function listLocalPackages(): Promise<LocalCachedPackage[]> {
