@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--verbose") == 0) {
             verbose_log = true;
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.3.0-id6-universal (QNX 6.5.0 armv7 | Production ZeroLog+SelfHeal+Lightweight)\n");
+            std::printf("nbt-carlinkd 1.3.1-id6-universal (QNX 6.5.0 armv7 | Production ZeroLog+SelfHeal+WifiSSH)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -214,10 +214,16 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.3.0-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.3.1-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d wifiSsh=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
                 cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
-                cfg.auto_start_fullscreen, cfg.auto_day_night);
+                cfg.auto_start_fullscreen, cfg.auto_day_night, cfg.wifi_ssh_enable);
+
+    // If user explicitly enabled Wi-Fi SSH toggle in ID6 Settings, bring up wfd0/uap0 port 22 + sshd
+    if (cfg.wifi_ssh_enable != 0) {
+        int rc = std::system("/opt/carlink/pf_carlink --wifi-ssh-on >/dev/null 2>&1");
+        (void)rc;
+    }
 
     // Lightweight v1.3.0: only bind HMI Unix IPC socket (unused ICCOA/UCar/RTSP/UIBC/RTP ports & USB poller removed)
     int ipc_listen_fd = carlink::create_ipc_listen_fd(sock_path);
@@ -544,6 +550,7 @@ int main(int argc, char** argv) {
                             cfg.auto_start_fullscreen = next_cfg.auto_start_fullscreen;
                             cfg.auto_day_night        = next_cfg.auto_day_night;
                             cfg.knob_mode             = next_cfg.knob_mode;
+                            cfg.wifi_ssh_enable       = next_cfg.wifi_ssh_enable;
                             bmw_input.set_cluster_enabled(cfg.hud_6wa_enable != 0);
                             bmw_input.set_rvc_auto_yield_enabled(cfg.rvc_auto_yield != 0);
                             bmw_input.set_car_sensor_feed_enabled(cfg.car_gps_speed_feed != 0);

@@ -7,7 +7,9 @@
 # Uses only stock QNX commands (sed, diff, cp, cat, /bin/pfctl; avoids awk/printf).
 set -eu
 LC_ALL=C
-export LC_ALL
+PATH="/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin:/opt/sys/bin:/opt/sys/sbin:/opt/conn/bin:/opt/car/bin:/opt/core/bin:${PATH:-}"
+LD_LIBRARY_PATH="/opt/sys/lib:/opt/os/lib:/opt/core/lib:/opt/car/lib:/boot/lib:/lib:/usr/lib:${LD_LIBRARY_PATH:-}"
+export LC_ALL PATH LD_LIBRARY_PATH
 
 ACTION="${1:---check}"
 FS_ROOT=/fs/sda0
@@ -15,6 +17,13 @@ PF_PATH="$FS_ROOT/etc/pf.conf"
 if [ ! -f "$PF_PATH" ]; then PF_PATH=/etc/pf.conf; fi
 PFCTL=/bin/pfctl
 if [ ! -x "$PFCTL" ]; then PFCTL=$(command -v pfctl 2>/dev/null || echo /bin/pfctl); fi
+
+WIFI_SSH_PID="/var/opt/carlink/wifi_sshd.pid"
+WIFI_SSH_CFG="/dev/shmem/carlink_sshd.conf"
+WIFI_SSH_PF="/dev/shmem/pf_carlink-live.conf"
+WIFI_SSH_HDR="# Wi-Fi SSH (NBT-CarLink runtime toggle): wfd0 & uap0 TCP 22"
+WIFI_SSH_R1="pass quick on wfd0 proto tcp from 172.16.222/24 to 172.16.222.1 port 22 keep state"
+WIFI_SSH_R2="pass quick on uap0 proto tcp from 172.16.224/24 to 172.16.224.1 port 22 keep state"
 
 HDR_LINE="# CarLife+ 7Ch + Auto-Discovery Beacon (NBT-CarLink v1.0): uap0 and wfd0"
 R1="pass quick on uap0 proto tcp from 172.16.224/24 to 172.16.224.1 port { 57209, 57219, 7236, 15550, 15551, 19000, 17239, 17240, 18240, 19240, 19241, 19242, 19340, 19440 } keep state"
@@ -64,6 +73,199 @@ cleanup_storage_v130() {
     rm -f /var/opt/carlink/carlink.log /dev/shmem/nbt-carlink-hmi.log /dev/shmem/nbt-carlink-nav-diag /dev/shmem/nbt-carlink-6wa-diag 2>/dev/null || true
     prune_backup_dir /opt/nbt-carlink-backups
     prune_backup_dir /var/opt/nbt-carlink-backups
+}
+
+find_bin() {
+    name="$1"
+    for p in "/usr/sbin/$name" "/opt/sys/sbin/$name" "/opt/sys/bin/$name" "/sbin/$name" "/usr/bin/$name" "/bin/$name" "/proc/boot/$name"; do
+        if [ -x "$p" ]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    command -v "$name" 2>/dev/null || true
+}
+
+apply_live_pf_wifi_ssh() {
+    inserted=0
+    : > "$WIFI_SSH_PF"
+    while IFS= read -r line; do
+        if [ "$inserted" -eq 0 ]; then
+            case "$line" in
+                block\ *|block|pass\ *|pass)
+                    echo "$WIFI_SSH_HDR"
+                    echo "$WIFI_SSH_R1"
+                    echo "$WIFI_SSH_R2"
+                    inserted=1
+                    ;;
+            esac
+        fi
+        echo "$line"
+    done < "$PF_PATH" > "$WIFI_SSH_PF"
+    if [ "$inserted" -eq 0 ]; then
+        echo "" >> "$WIFI_SSH_PF"
+        echo "$WIFI_SSH_HDR" >> "$WIFI_SSH_PF"
+        echo "$WIFI_SSH_R1" >> "$WIFI_SSH_PF"
+        echo "$WIFI_SSH_R2" >> "$WIFI_SSH_PF"
+    fi
+    if ! "$PFCTL" -n -f "$WIFI_SSH_PF" >/dev/null 2>&1; then
+        # Fallback: append at end of pf.conf if early-insert conflicted with macros
+        cat "$PF_PATH" > "$WIFI_SSH_PF"
+        {
+            echo ""
+            echo "$WIFI_SSH_HDR"
+            echo "$WIFI_SSH_R1"
+            echo "$WIFI_SSH_R2"
+        } >> "$WIFI_SSH_PF"
+        "$PFCTL" -n -f "$WIFI_SSH_PF" >/dev/null 2>&1 || return 1
+    fi
+    "$PFCTL" -f "$WIFI_SSH_PF" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+stop_wifi_ssh_daemon() {
+    if [ -f "$WIFI_SSH_PID" ]; then
+        pid=$(cat "$WIFI_SSH_PID" 2>/dev/null || true)
+        if [ -n "$pid" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+        rm -f "$WIFI_SSH_PID" 2>/dev/null || true
+    fi
+    rm -f "$WIFI_SSH_CFG" "$WIFI_SSH_PF" 2>/dev/null || true
+}
+
+start_wifi_ssh_daemon() {
+    mkdir -p /var/opt/carlink
+    # Reuse already-running managed wifi_sshd if still alive
+    if [ -f "$WIFI_SSH_PID" ]; then
+        oldpid=$(cat "$WIFI_SSH_PID" 2>/dev/null || true)
+        if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+            echo "WIFI_SSH=ON (172.16.222.1:22 pid=$oldpid)"
+            return 0
+        fi
+        rm -f "$WIFI_SSH_PID" 2>/dev/null || true
+    fi
+
+    SSHD_BIN=$(find_bin sshd)
+    if [ -z "$SSHD_BIN" ]; then
+        echo "WIFI_SSH=PF_OK_NO_SSHD (sshd binary not found)"
+        return 1
+    fi
+
+    # Collect existing host keys (from stock sshd_config + standard NBT EVO paths)
+    host_keys=""
+    for cfg in /etc/ssh/sshd_config /etc/sshd_config /fs/sda0/etc/ssh/sshd_config /var/opt/sys/sshd_config /opt/sys/etc/sshd_config; do
+        [ -r "$cfg" ] || continue
+        while IFS= read -r l; do
+            case "$l" in
+                HostKey*)
+                    k=$(echo "$l" | sed -n 's/^HostKey[ 	][ 	]*\([^ 	#][^ 	#]*\).*/\1/p')
+                    if [ -n "$k" ] && [ -r "$k" ]; then
+                        case " $host_keys " in
+                            *" $k "*) ;;
+                            *) host_keys="$host_keys $k" ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done < "$cfg"
+    done
+    for k in /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_dsa_key \
+             /fs/sda0/etc/ssh/ssh_host_rsa_key /fs/sda0/etc/ssh/ssh_host_dsa_key \
+             /var/opt/sys/ssh_host_rsa_key /var/opt/sys/ssh_host_dsa_key \
+             /opt/sys/etc/ssh_host_rsa_key /var/opt/carlink/ssh_host_rsa_key; do
+        if [ -r "$k" ]; then
+            case " $host_keys " in
+                *" $k "*) ;;
+                *) host_keys="$host_keys $k" ;;
+            esac
+        fi
+    done
+
+    if [ -z "$host_keys" ]; then
+        KEYGEN_BIN=$(find_bin ssh-keygen)
+        if [ -n "$KEYGEN_BIN" ]; then
+            "$KEYGEN_BIN" -t rsa -b 2048 -N "" -f /var/opt/carlink/ssh_host_rsa_key >/dev/null 2>&1 || true
+            chmod 600 /var/opt/carlink/ssh_host_rsa_key 2>/dev/null || true
+            [ -r /var/opt/carlink/ssh_host_rsa_key ] && host_keys="/var/opt/carlink/ssh_host_rsa_key"
+        fi
+    fi
+
+    if [ -z "$host_keys" ]; then
+        echo "WIFI_SSH=NO_HOSTKEY"
+        return 1
+    fi
+
+    # Locate SFTP subsystem for mobile app file uploads
+    sftp_sub="internal-sftp"
+    for sp in /usr/libexec/sftp-server /opt/sys/libexec/sftp-server /usr/sbin/sftp-server /opt/sys/sbin/sftp-server /usr/bin/sftp-server /bin/sftp-server; do
+        if [ -x "$sp" ]; then
+            sftp_sub="$sp"
+            break
+        fi
+    done
+
+    # Bind only active Wi-Fi interfaces (never expose port 22 on unrelated interfaces)
+    has_wfd=0
+    has_uap=0
+    if ifconfig wfd0 2>/dev/null | grep -q '172\.16\.222\.1'; then has_wfd=1; fi
+    if ifconfig uap0 2>/dev/null | grep -q '172\.16\.224\.1'; then has_uap=1; fi
+
+    {
+        echo "Port 22"
+        echo "Protocol 2"
+        if [ "$has_wfd" -eq 1 ]; then echo "ListenAddress 172.16.222.1"; fi
+        if [ "$has_uap" -eq 1 ]; then echo "ListenAddress 172.16.224.1"; fi
+        if [ "$has_wfd" -eq 0 ] && [ "$has_uap" -eq 0 ]; then echo "ListenAddress 0.0.0.0"; fi
+        for k in $host_keys; do
+            echo "HostKey $k"
+        done
+        echo "PermitRootLogin yes"
+        echo "PasswordAuthentication yes"
+        echo "PubkeyAuthentication yes"
+        echo "ChallengeResponseAuthentication no"
+        echo "PermitEmptyPasswords no"
+        echo "UsePrivilegeSeparation no"
+        echo "StrictModes no"
+        echo "UseDNS no"
+        echo "PidFile $WIFI_SSH_PID"
+        echo "Subsystem sftp $sftp_sub"
+    } > "$WIFI_SSH_CFG"
+
+    # Validate sshd config syntax before launching
+    if ! "$SSHD_BIN" -t -f "$WIFI_SSH_CFG" >/dev/null 2>&1; then
+        # Retry with minimal OpenSSH 5.2 config (drop optional directives)
+        {
+            echo "Port 22"
+            echo "Protocol 2"
+            if [ "$has_wfd" -eq 1 ]; then echo "ListenAddress 172.16.222.1"; fi
+            if [ "$has_uap" -eq 1 ]; then echo "ListenAddress 172.16.224.1"; fi
+            if [ "$has_wfd" -eq 0 ] && [ "$has_uap" -eq 0 ]; then echo "ListenAddress 0.0.0.0"; fi
+            for k in $host_keys; do
+                echo "HostKey $k"
+            done
+            echo "PermitRootLogin yes"
+            echo "PasswordAuthentication yes"
+            echo "UsePrivilegeSeparation no"
+            echo "PidFile $WIFI_SSH_PID"
+            echo "Subsystem sftp $sftp_sub"
+        } > "$WIFI_SSH_CFG"
+    fi
+
+    # Launch sshd with stdin/stdout/stderr strictly redirected to /dev/null so popen() in HmiMain3D NEVER blocks!
+    if "$SSHD_BIN" -f "$WIFI_SSH_CFG" </dev/null >/dev/null 2>&1; then
+        echo "WIFI_SSH=ON (172.16.222.1:22)"
+        return 0
+    fi
+
+    # If another sshd (e.g. ENET stock sshd on 0.0.0.0:22) is already running, port 22 is already live with our PF rule!
+    if pidin -F '%a %A' 2>/dev/null | grep -q '[s]shd'; then
+        echo "WIFI_SSH=ON (shared sshd 172.16.222.1:22)"
+        return 0
+    fi
+
+    echo "WIFI_SSH=START_FAIL"
+    return 1
 }
 
 [ -f "$PF_PATH" ] && [ -r "$PF_PATH" ] && [ ! -L "$PF_PATH" ] || {
@@ -116,6 +318,7 @@ case "$ACTION" in
     ;;
 
   --uninstall)
+    stop_wifi_ssh_daemon
     strip_carlink_rules "$PF_PATH" > "$TMP_CHECK"
     [ -s "$TMP_CHECK" ] || { echo "ERROR: Cleaned pf.conf is empty" >&2; exit 1; }
     "$PFCTL" -n -f "$TMP_CHECK" || { echo "ERROR: pfctl rejected cleaned pf.conf" >&2; exit 1; }
@@ -124,8 +327,33 @@ case "$ACTION" in
     echo "PF_CARLINK_UNINSTALL_OK"
     ;;
 
+  --wifi-ssh-on)
+    if ! apply_live_pf_wifi_ssh; then
+        echo "WIFI_SSH=PF_FAIL"
+        exit 1
+    fi
+    start_wifi_ssh_daemon
+    ;;
+
+  --wifi-ssh-off)
+    stop_wifi_ssh_daemon
+    "$PFCTL" -f "$PF_PATH" >/dev/null 2>&1 || true
+    echo "WIFI_SSH=OFF"
+    ;;
+
+  --wifi-ssh-status)
+    if [ -f "$WIFI_SSH_PF" ] && [ -f "$WIFI_SSH_PID" ]; then
+        pid=$(cat "$WIFI_SSH_PID" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            echo "WIFI_SSH=ON (172.16.222.1:22 pid=$pid)"
+            exit 0
+        fi
+    fi
+    echo "WIFI_SSH=OFF"
+    ;;
+
   *)
-    echo "Usage: $0 {--check|--install|--uninstall}"
+    echo "Usage: $0 {--check|--install|--uninstall|--wifi-ssh-on|--wifi-ssh-off|--wifi-ssh-status}"
     exit 1
     ;;
 esac

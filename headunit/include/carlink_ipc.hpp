@@ -99,6 +99,7 @@ struct DaemonConfig {
     int      auto_start_fullscreen; // 1 = Auto-start daemon & auto-present fullscreen on connect
     int      auto_day_night;        // 1 = Auto-switch CarLife+ & 6WA day/night via headlight sensor
     int      fuel_tank_liters;      // Tank capacity in liters for CDS sensors.fuel -> % (F30/F35 = 60L)
+    int      wifi_ssh_enable;       // 0 = OFF (default), 1 = Enable wfd0/uap0 port 22 PF rule + sshd
 };
 
 bool load_config(const char* path, DaemonConfig* out_cfg);

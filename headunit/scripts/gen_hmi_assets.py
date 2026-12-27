@@ -29,7 +29,7 @@ ZH_CN = """100000=中文 (简体)
 14=打开 CarLife+
 15=开机自动启动
 16=关于
-17=NBT-CarLink v1.3.0: 宝马 ID6 原生 CarLife+ 正式稳定版\\n零磁盘日志写入、自动清理历史备份、守护进程异常自动拉起、精简轻量化运行
+17=NBT-CarLink v1.3.1: 宝马 ID6 原生 CarLife+ 正式稳定版\\n新增 Wi-Fi SSH 开关（172.16.222.1:22，按需启停免ENET线）、零磁盘日志、守护自愈与备份清理
 23=设置
 24=开机自动启动并全屏
 25=虚拟光标模式 (无触屏备用)
@@ -41,6 +41,7 @@ ZH_CN = """100000=中文 (简体)
 33=倒车自动切换倒车影像
 34=原车车速+GPS反哺导航
 35=自动切换日/夜模式
+36=Wi-Fi SSH 开关 (172.16.222.1:22)
 """
 
 EN_US = """100000=English (US)
@@ -53,7 +54,7 @@ EN_US = """100000=English (US)
 14=Open CarLife+
 15=Start automatically
 16=About
-17=NBT-CarLink v1.3.0: Native Wireless CarLife+ Production Release for BMW ID5/ID6\\nZero disk logging, auto backup pruning, daemon self-healing watchdog, lightweight runtime
+17=NBT-CarLink v1.3.1: Native Wireless CarLife+ for BMW ID5/ID6\\nAdded Wi-Fi SSH toggle (172.16.222.1:22), zero disk logging, auto backup pruning & daemon self-heal
 23=Settings
 24=Auto start & fullscreen
 25=Virtual Cursor Mode
@@ -65,6 +66,7 @@ EN_US = """100000=English (US)
 33=Auto Reverse Camera Yield
 34=Car Speed + GPS Nav Feed
 35=Auto Day/Night Mode
+36=Wi-Fi SSH (172.16.222.1:22)
 """
 
 LOCALES = {

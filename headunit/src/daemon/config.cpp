@@ -27,6 +27,7 @@ static void set_defaults(DaemonConfig* cfg) {
     cfg->auto_start_fullscreen = 1;   // Auto-start & auto-fullscreen ON by default
     cfg->auto_day_night        = 1;   // Headlight auto day/night ON by default
     cfg->fuel_tank_liters      = 60;  // BMW F30/F35 3-Series 60L tank capacity
+    cfg->wifi_ssh_enable       = 0;   // Wi-Fi SSH OFF by default for security
 }
 
 static void trim_crlf(char* s) {
@@ -98,6 +99,8 @@ bool load_config(const char* path, DaemonConfig* out_cfg) {
         } else if (std::strcmp(key, "fuel_tank_liters") == 0) {
             int l = std::atoi(val);
             if (l >= 20 && l <= 120) out_cfg->fuel_tank_liters = l;
+        } else if (std::strcmp(key, "wifi_ssh_enable") == 0) {
+            out_cfg->wifi_ssh_enable = (std::atoi(val) != 0) ? 1 : 0;
         }
     }
 

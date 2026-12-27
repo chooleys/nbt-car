@@ -28,6 +28,7 @@
       <raAction id="99"/>
       <raAction id="103"/>
       <raAction id="107"/>
+      <raAction id="111"/>
       <raAction id="411"/>
       <raAction id="412"/>
       <raAction id="413"/>
@@ -65,6 +66,8 @@
       <textIdModel id="105" textId="34"><synonyms/></textIdModel>
       <raBoolModel id="108"/>
       <textIdModel id="109" textId="35"><synonyms/></textIdModel>
+      <raBoolModel id="112"/>
+      <textIdModel id="113" textId="36"><synonyms/></textIdModel>
 
       <textIdModel id="400" textId="29"><synonyms/></textIdModel>
       <textIdModel id="404" textId="30"><synonyms/></textIdModel>
@@ -152,6 +155,7 @@
           <separator id="409"/>
           <checkbox action="87" id="90" model="88" textModel="89" text="Virtual Cursor Mode"/>
           <checkbox action="91" id="94" model="92" textModel="93" text="Use Wi-Fi Direct (wfd0)"/>
+          <checkbox action="111" id="114" model="112" textModel="113" text="Wi-Fi SSH (172.16.222.1)"/>
           <separator id="410"/>
           <button action="411" id="401" model="400" text="Install PF Rules"/>
           <button action="412" id="402" model="404" text="Check PF Rules"/>

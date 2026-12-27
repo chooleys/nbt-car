@@ -66,6 +66,8 @@ static const unsigned kActGpsFeed     = 103;
 static const unsigned kModelGpsFeed   = 104;
 static const unsigned kActDayNight    = 107;
 static const unsigned kModelDayNight  = 108;
+static const unsigned kActWifiSsh     = 111;
+static const unsigned kModelWifiSsh   = 112;
 static const unsigned kModelAbout     = 37;
 static const unsigned kModelAbout2    = 38;
 static const unsigned kModelAbout3    = 39;
@@ -165,6 +167,7 @@ bool g_hud_6wa     = true;
 bool g_rvc_yield   = true;
 bool g_gps_feed    = true;
 bool g_day_night   = true;
+bool g_wifi_ssh    = false;
 int  g_tank_liters = 60;
 bool g_cds_bound   = false;
 int  g_last_dn     = -1;
@@ -363,6 +366,7 @@ void load_settings_from_disk() {
     g_rvc_yield   = true;
     g_gps_feed    = true;
     g_day_night   = true;
+    g_wifi_ssh    = false;
     g_tank_liters = 60;
 
     FILE* fp = std::fopen(carlink::kDefaultConfig, "r");
@@ -385,6 +389,7 @@ void load_settings_from_disk() {
         else if (std::strcmp(k, "car_gps_speed_feed") == 0) g_gps_feed = (std::atoi(v) != 0);
         else if (std::strcmp(k, "auto_start_fullscreen") == 0) g_auto_start = (std::atoi(v) != 0);
         else if (std::strcmp(k, "auto_day_night") == 0) g_day_night = (std::atoi(v) != 0);
+        else if (std::strcmp(k, "wifi_ssh_enable") == 0) g_wifi_ssh = (std::atoi(v) != 0);
         else if (std::strcmp(k, "fuel_tank_liters") == 0) {
             int l = std::atoi(v);
             if (l >= 20 && l <= 120) g_tank_liters = l;
@@ -567,6 +572,7 @@ void refresh_settings_ui(void* self) {
     set_model_bool(self, kModelDayNight,  g_day_night);
     set_model_bool(self, kModelKnobMode,  g_knob_cursor);
     set_model_bool(self, kModelUseWfd,    g_use_wfd);
+    set_model_bool(self, kModelWifiSsh,   g_wifi_ssh);
 
     bool running = ensure_ipc_connected();
     char wfd_pass[64] = "";
@@ -577,25 +583,26 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "v1.3.0 | %s | %s | Key:%s",
+        std::snprintf(status, sizeof(status), "v1.3.1 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "v1.3.0 | %s | DIRECT-03 Key: %s",
-                      running ? "RUNNING" : "IDLE",
+        std::snprintf(status, sizeof(status), "v1.3.1 | %s | SSH:%s | Key: %s",
+                      running ? "RUN" : "IDLE",
+                      g_wifi_ssh ? "ON" : "OFF",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "v1.3.0 | %s | Wi-Fi: %s | Key: %s",
-                      running ? "RUNNING" : "IDLE",
-                      has_ap ? ssid : "uap0/wfd0",
-                      has_ap ? pass : "(see app)");
+        std::snprintf(status, sizeof(status), "v1.3.1 | %s | SSH:%s | Wi-Fi: %s",
+                      running ? "RUN" : "IDLE",
+                      g_wifi_ssh ? "ON" : "OFF",
+                      has_ap ? ssid : "uap0/wfd0");
     }
     set_model_str(self, kModelStatus, status);
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.3.0-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.3.1-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -619,7 +626,7 @@ void read_daemon_version(char* out_ver, size_t cap) {
 void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
     if (quick_seed) {
-        std::snprintf(ver, sizeof(ver), "%s", "1.3.0-id6-universal");
+        std::snprintf(ver, sizeof(ver), "%s", "1.3.1-id6-universal");
     } else {
         read_daemon_version(ver, sizeof(ver));
     }
@@ -631,7 +638,7 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
 
     char line1[128], line2[128], line3[128], line4[128];
     std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
-    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.0 | Status: %s",
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.1 | Status: %s",
                   streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
     std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
                   has_wfd ? wfd_pass : "(see app)");
@@ -793,6 +800,16 @@ bool on_act_use_wfd(void* self, const void* /*parcel*/) {
     g_use_wfd = !g_use_wfd;
     save_ini_key("wifi_iface", g_use_wfd ? "wfd0" : "uap0");
     set_model_bool(self, kModelUseWfd, g_use_wfd);
+    send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
+    return true;
+}
+
+bool on_act_wifi_ssh(void* self, const void* /*parcel*/) {
+    g_wifi_ssh = !g_wifi_ssh;
+    save_ini_key("wifi_ssh_enable", g_wifi_ssh ? "1" : "0");
+    set_model_bool(self, kModelWifiSsh, g_wifi_ssh);
+    run_pf_action(self, g_wifi_ssh ? "--wifi-ssh-on" : "--wifi-ssh-off",
+                  g_wifi_ssh ? "WIFI_SSH=ON" : "WIFI_SSH=OFF");
     send_ipc_event(carlink::IPC_SETTINGS_RELOAD);
     return true;
 }
@@ -1177,6 +1194,7 @@ bool app_on_init(void* self) {
     reg_action(self, kActDayNight,    &on_act_day_night);
     reg_action(self, kActKnobMode,    &on_act_knob_mode);
     reg_action(self, kActUseWfd,      &on_act_use_wfd);
+    reg_action(self, kActWifiSsh,     &on_act_wifi_ssh);
     reg_action(self, kActPfInstall,   &on_act_pf_install);
     reg_action(self, kActPfCheck,     &on_act_pf_check);
     reg_action(self, kActPfUninstall, &on_act_pf_uninstall);
