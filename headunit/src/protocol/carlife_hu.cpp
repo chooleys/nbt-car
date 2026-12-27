@@ -1032,16 +1032,7 @@ struct CarlifeHuServer::Impl {
     }
 
     void write_nav_diag_snapshot() {
-        FILE* fp = std::fopen("/dev/shmem/nbt-carlink-nav-diag", "w");
-        if (!fp) return;
-        std::fprintf(fp, "SUB=[%s]\n", diag_sub_summary.empty() ? "none" : diag_sub_summary.c_str());
-        std::fprintf(fp, "NAV=[%s]\n", diag_nav_summary.empty() ? "none" : diag_nav_summary.c_str());
-        std::fprintf(fp, "NAVI_INFO=[%s]\n", diag_navi_info_summary.empty() ? "none" : diag_navi_info_summary.c_str());
-        std::fprintf(fp, "ASSIST=[%s]\n", diag_assist_summary.empty() ? "none" : diag_assist_summary.c_str());
-        if (!diag_uncl_summary.empty()) {
-            std::fprintf(fp, "UNCL=[%s]\n", diag_uncl_summary.c_str());
-        }
-        std::fclose(fp);
+        // Production v1.3.0: disabled runtime diagnostic snapshot writes (zero shmem I/O).
     }
 
     static std::string pb_debug_dump(const uint8_t* data, size_t len) {

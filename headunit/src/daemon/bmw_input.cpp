@@ -2563,18 +2563,6 @@ struct BmwInputManager::Impl {
             hud_last_dist_unit.clear();
         }
 
-        if (first_show || road_changed || dist_vis_changed || num_changed) {
-            FILE* df = std::fopen("/dev/shmem/nbt-carlink-6wa-diag", "w");
-            if (df) {
-                std::fprintf(df, "6WA mode=%d buf=%dx%d uni=%d/%d h2='%s' h3='%s' h4='%s' navTotal=%dm navTime=%ds assist=%d@%dm errs=%u lastErr='%s'\n",
-                             mode, hud_canvas_w, hud_canvas_h, hud_allow_unicode ? 1 : 0, hud_allow_unicode_dist ? 1 : 0,
-                             line2.c_str(), dist_num.c_str(), dist_unit.c_str(),
-                             static_cast<int>(hud_nav_total_m), static_cast<int>(hud_nav_time_s),
-                             static_cast<int>(hud_assist_speed), static_cast<int>(hud_assist_dist_m),
-                             hud_errs_logged, hud_last_err);
-                std::fclose(df);
-            }
-        }
         need_drain = true;
         pthread_mutex_unlock(&hud_mu);
         if (need_drain) drain_hud_queue();

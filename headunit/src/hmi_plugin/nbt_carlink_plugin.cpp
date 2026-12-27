@@ -151,7 +151,12 @@ bool        g_menu_focused = false;
 bool        g_proj_focused = false;
 bool        g_proj_visible = false;
 bool        g_was_streaming = false;
+bool        g_user_stopped = false;
 int         g_hold_tries = 0;
+int         g_boot_ticks = 0;
+int         g_dead_ticks = 0;
+int         g_respawn_cooldown = 0;
+int         g_respawn_count = 0;
 
 bool g_auto_start  = true;
 bool g_knob_cursor = false;
@@ -171,11 +176,8 @@ bool g_about_seeded = false;
 char g_last_pf_msg[96] = "";
 
 void hmi_log(const char* msg) {
-    FILE* fp = std::fopen(kHmiLogFile, "a");
-    if (fp) {
-        std::fprintf(fp, "[%ld] %s\n", static_cast<long>(std::time(nullptr)), msg);
-        std::fclose(fp);
-    }
+    (void)msg;
+    // Production v1.3.0: zero file logging to avoid storage/shmem growth.
 }
 
 void write_shmem_state(const char* state_str) {
@@ -498,8 +500,9 @@ void spawn_daemon_process() {
     if (!file_exists("/opt/carlink/nbt-carlinkd")) return;
 
     ::mkdir(carlink::kRuntimeDir, 0755);
+    ::unlink("/var/opt/carlink/carlink.log");
     int in_fd  = ::open("/dev/null", O_RDONLY);
-    int out_fd = ::open("/var/opt/carlink/carlink.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    int out_fd = ::open("/dev/null", O_WRONLY);
     if (in_fd < 0 || out_fd < 0) {
         if (in_fd >= 0) ::close(in_fd);
         if (out_fd >= 0) ::close(out_fd);
@@ -574,16 +577,16 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "v1.2.6 | %s | %s | Key:%s",
+        std::snprintf(status, sizeof(status), "v1.3.0 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "v1.2.6 | %s | DIRECT-03 Key: %s",
+        std::snprintf(status, sizeof(status), "v1.3.0 | %s | DIRECT-03 Key: %s",
                       running ? "RUNNING" : "IDLE",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "v1.2.6 | %s | Wi-Fi: %s | Key: %s",
+        std::snprintf(status, sizeof(status), "v1.3.0 | %s | Wi-Fi: %s | Key: %s",
                       running ? "RUNNING" : "IDLE",
                       has_ap ? ssid : "uap0/wfd0",
                       has_ap ? pass : "(see app)");
@@ -592,7 +595,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.2.6-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.3.0-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -616,7 +619,7 @@ void read_daemon_version(char* out_ver, size_t cap) {
 void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
     if (quick_seed) {
-        std::snprintf(ver, sizeof(ver), "%s", "1.2.6-id6-universal");
+        std::snprintf(ver, sizeof(ver), "%s", "1.3.0-id6-universal");
     } else {
         read_daemon_version(ver, sizeof(ver));
     }
@@ -628,7 +631,7 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
 
     char line1[128], line2[128], line3[128], line4[128];
     std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
-    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.2.6 | Status: %s",
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.0 | Status: %s",
                   streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
     std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
                   has_wfd ? wfd_pass : "(see app)");
@@ -693,6 +696,9 @@ bool resolve_bmw_api() {
 
 bool on_act_start(void* self, const void* /*parcel*/) {
     hmi_log("Action 21: Start CarLife+");
+    g_user_stopped  = false;
+    g_dead_ticks    = 0;
+    g_respawn_count = 0;
     clear_boot_guard();
     ensure_daemon_running();
     ::usleep(120000);
@@ -710,6 +716,8 @@ bool on_act_stop(void* self, const void* /*parcel*/) {
         return true;
     }
     hmi_log("Action 22: Force Stop");
+    g_user_stopped = true;
+    g_dead_ticks   = 0;
     stop_daemon();
     refresh_settings_ui(self);
     return true;
@@ -1109,6 +1117,25 @@ void poll_runnable_tick(void* /*r*/) {
         }
     }
     g_was_streaming = streaming;
+
+    // Gentle daemon self-healing watchdog (active after 15s boot settle, respects manual Force Stop,
+    // 5s dead confirm + 20s cooldown + max 6 respawns per ignition cycle -> zero restart storms!)
+    if (g_boot_ticks < 20) ++g_boot_ticks;
+    if (g_respawn_cooldown > 0) --g_respawn_cooldown;
+    if (g_boot_ticks >= 15 && !g_user_stopped && g_auto_start &&
+        !file_exists(kDisableFlag) && !file_exists(kAutoStartFlag)) {
+        if (is_daemon_pid_alive()) {
+            g_dead_ticks = 0;
+        } else {
+            ++g_dead_ticks;
+            if (g_dead_ticks >= 5 && g_respawn_cooldown == 0 && g_respawn_count < 6) {
+                g_dead_ticks       = 0;
+                g_respawn_cooldown = 20;
+                ++g_respawn_count;
+                spawn_daemon_process();
+            }
+        }
+    }
 
     if (g_api.plugin_post) {
         g_api.plugin_post(g_app, &g_poll_runnable, 1000U);

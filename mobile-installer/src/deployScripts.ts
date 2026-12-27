@@ -34,8 +34,21 @@ export const CARLINK_DEPLOY_CMD = `
   [ -d /opt/carlink ] && cp -Rp /opt/carlink /opt/nbt-carlink-backups/$TS/ 2>/dev/null || true
   [ -d /opt/hmi/ID5/data/ro/Plugins/NbtCarlink ] && cp -Rp /opt/hmi/ID5/data/ro/Plugins/NbtCarlink /opt/nbt-carlink-backups/$TS/ 2>/dev/null || true
   [ -d /var/opt/carlink ] && cp -Rp /var/opt/carlink /var/opt/nbt-carlink-backups/$TS/ 2>/dev/null || true
+  for bdir in /opt/nbt-carlink-backups /var/opt/nbt-carlink-backups; do
+    [ -d "$bdir" ] || continue
+    btot=0
+    for d in "$bdir"/*; do [ -d "$d" ] || continue; btot=$((btot + 1)); done
+    if [ "$btot" -gt 2 ]; then
+      brem=$((btot - 2))
+      bcnt=0
+      for d in "$bdir"/*; do
+        [ -d "$d" ] || continue
+        if [ "$bcnt" -lt "$brem" ]; then rm -rf "$d" 2>/dev/null || true; bcnt=$((bcnt + 1)); fi
+      done
+    fi
+  done
   mkdir -p /opt/carlink /opt/hmi/ID5/data/ro/Plugins/NbtCarlink /var/opt/carlink
-  rm -f /opt/carlink/nbt-carlinkd /opt/carlink/pf_carlink /opt/carlink/app.disable /var/opt/carlink/hmi_boot_guard
+  rm -f /opt/carlink/nbt-carlinkd /opt/carlink/pf_carlink /opt/carlink/app.disable /var/opt/carlink/hmi_boot_guard /var/opt/carlink/carlink.log
   rm -f /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/*
   cp -f /var/opt/carlink-stage/opt/carlink/* /opt/carlink/
   cp -f /var/opt/carlink-stage/opt/hmi/ID5/data/ro/Plugins/NbtCarlink/* /opt/hmi/ID5/data/ro/Plugins/NbtCarlink/
@@ -54,12 +67,12 @@ export const CARLINK_DEPLOY_CMD = `
   echo "MDEV_CHECK=$MDEV"
   USB=$(/opt/carlink/nbt-carlinkd --probe-usb 2>&1 || true)
   echo "USB_CHECK=$USB"
-  /opt/carlink/nbt-carlinkd --config /var/opt/carlink/carlink.ini >/var/opt/carlink/carlink.log 2>&1 </dev/null &
+  /opt/carlink/nbt-carlinkd --config /var/opt/carlink/carlink.ini >/dev/null 2>&1 </dev/null &
   sleep 1
   PROC=$(pidin -F '%a %A' 2>/dev/null | grep '[n]bt-carlinkd' || true)
   echo "DAEMON_PROC=$PROC"
   echo "=== DAEMON_LOG ==="
-  cat /var/opt/carlink/carlink.log 2>/dev/null || true
+  echo "(Production v1.3.0: 零磁盘日志模式已启用，不写入 carlink.log)"
   command -v sync >/dev/null 2>&1 && sync || true
   echo "INSTALL_OK"
 `;

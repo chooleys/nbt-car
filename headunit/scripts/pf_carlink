@@ -37,6 +37,35 @@ strip_carlink_rules() {
         "$1"
 }
 
+prune_backup_dir() {
+    base="$1"
+    [ -d "$base" ] || return 0
+    total=0
+    for d in "$base"/*; do
+        [ -d "$d" ] || continue
+        total=$((total + 1))
+    done
+    if [ "$total" -le 2 ]; then
+        return 0
+    fi
+    remove_n=$((total - 2))
+    removed=0
+    for d in "$base"/*; do
+        [ -d "$d" ] || continue
+        if [ "$removed" -lt "$remove_n" ]; then
+            rm -rf "$d" 2>/dev/null || true
+            removed=$((removed + 1))
+        fi
+    done
+    echo "BACKUP_PRUNE=$base (removed=$removed kept=2)"
+}
+
+cleanup_storage_v130() {
+    rm -f /var/opt/carlink/carlink.log /dev/shmem/nbt-carlink-hmi.log /dev/shmem/nbt-carlink-nav-diag /dev/shmem/nbt-carlink-6wa-diag 2>/dev/null || true
+    prune_backup_dir /opt/nbt-carlink-backups
+    prune_backup_dir /var/opt/nbt-carlink-backups
+}
+
 [ -f "$PF_PATH" ] && [ -r "$PF_PATH" ] && [ ! -L "$PF_PATH" ] || {
     echo "ERROR: Cannot read PF config at $PF_PATH" >&2
     exit 1
@@ -57,6 +86,7 @@ case "$ACTION" in
     ;;
 
   --install)
+    cleanup_storage_v130
     if grep -q "NBT-CarLink v1.0" "$PF_PATH" 2>/dev/null && grep -q "17239" "$PF_PATH" 2>/dev/null; then
         "$PFCTL" -n -f "$PF_PATH" >/dev/null 2>&1
         echo "PF_CARLINK_ALREADY_INSTALLED"
