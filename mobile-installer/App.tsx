@@ -62,11 +62,16 @@ import {
 import { styles } from './src/styles';
 import {
   DEFAULT_PROGRAMS,
+  DEFAULT_SSH_PROFILES,
   DeploySubTab,
   PREFS_KEY_PROGRAMS,
   PREFS_KEY_SSH,
+  PREFS_KEY_SSH_V2,
   ProgramProfile,
   SavedSshPrefs,
+  SavedSshPrefsV2,
+  SshConnMode,
+  SshModeProfile,
   TabId,
 } from './src/types';
 
@@ -121,10 +126,17 @@ function InstallerScreen() {
   const [showAllReleases, setShowAllReleases] = useState(false);
   const [showAdvancedWifiIp, setShowAdvancedWifiIp] = useState(false);
 
-  // SSH state
-  const [host, setHost] = useState('169.254.199.99');
-  const [portText, setPortText] = useState('22');
-  const [username, setUsername] = useState('root');
+  // SSH state (with per-connection-mode saved profiles: wifi / bridge / enet)
+  const [sshMode, setSshMode] = useState<SshConnMode>('wifi');
+  const [sshProfiles, setSshProfiles] = useState<Record<SshConnMode, SshModeProfile>>(() => ({
+    wifi: { ...DEFAULT_SSH_PROFILES.wifi },
+    bridge: { ...DEFAULT_SSH_PROFILES.bridge },
+    enet: { ...DEFAULT_SSH_PROFILES.enet },
+  }));
+  const sshPrefsLoadedRef = useRef(false);
+  const [host, setHost] = useState(DEFAULT_SSH_PROFILES.wifi.host);
+  const [portText, setPortText] = useState(DEFAULT_SSH_PROFILES.wifi.portText);
+  const [username, setUsername] = useState(DEFAULT_SSH_PROFILES.wifi.username);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [privateKeyPath, setPrivateKeyPath] = useState('');
@@ -177,7 +189,7 @@ function InstallerScreen() {
   const [shellOutput, setShellOutput] = useState('');
 
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v1.1.0）：4分页重构 + 多车机程序通用部署 + SSH记忆 + 远程终端！`,
+    `[${localTimeStr()}] 已就绪（v1.2.0）：支持开流量直连车机 Wi-Fi SSH + 分模式记忆 IP/端口/密码！`,
   ]);
 
   const appendLog = (line: string) => {
@@ -199,20 +211,121 @@ function InstallerScreen() {
     [localPackages, activeProgram.repoSlug]
   );
 
+  const applyProfileToForm = (prof: SshModeProfile, builtInPrivPath: string) => {
+    setHost(prof.host);
+    setPortText(prof.portText || '22');
+    setUsername(prof.username || 'root');
+    setPassword(prof.password || '');
+    if (prof.useAppKey && builtInPrivPath) {
+      setPrivateKeyPath(builtInPrivPath);
+      setPrivateKeyName('本机内置密钥 (ecdsa-sha2-nistp256)');
+    } else if (prof.privateKeyPath) {
+      setPrivateKeyPath(prof.privateKeyPath);
+      setPrivateKeyName(prof.privateKeyName || '外部私钥');
+    } else {
+      setPrivateKeyPath('');
+      setPrivateKeyName('');
+    }
+  };
+
+  const buildCurrentModeProfile = (overrides?: Partial<SshModeProfile>): SshModeProfile => {
+    const curUseAppKey =
+      overrides?.useAppKey !== undefined
+        ? overrides.useAppKey
+        : Boolean(privateKeyPath && appPrivateKeyPath && privateKeyPath === appPrivateKeyPath);
+    const nextPrivPath =
+      overrides?.privateKeyPath !== undefined
+        ? overrides.privateKeyPath
+        : curUseAppKey
+          ? ''
+          : privateKeyPath;
+    const nextPrivName =
+      overrides?.privateKeyName !== undefined
+        ? overrides.privateKeyName
+        : curUseAppKey
+          ? ''
+          : privateKeyName;
+    return {
+      host: (overrides?.host ?? host).trim(),
+      portText: (overrides?.portText ?? portText).trim() || '22',
+      username: (overrides?.username ?? username).trim() || 'root',
+      password: overrides?.password ?? password,
+      useAppKey: curUseAppKey,
+      privateKeyPath: nextPrivPath || undefined,
+      privateKeyName: nextPrivName || undefined,
+    };
+  };
+
+  const saveAllSshPrefs = (
+    nextActiveMode: SshConnMode,
+    nextProfiles: Record<SshConnMode, SshModeProfile>
+  ) => {
+    const payloadV2: SavedSshPrefsV2 = {
+      activeMode: nextActiveMode,
+      profiles: nextProfiles,
+    };
+    void setAppPrefsJson(PREFS_KEY_SSH_V2, JSON.stringify(payloadV2)).catch(() => {});
+  };
+
   const persistSshPrefs = (
     nextHost: string,
     nextPort: string,
     nextUser: string,
-    useAppKey: boolean
+    useAppKey: boolean,
+    nextPassword?: string,
+    modeOverride?: SshConnMode
   ) => {
-    const payload: SavedSshPrefs = {
-      host: nextHost.trim(),
-      portText: nextPort.trim() || '22',
-      username: nextUser.trim() || 'root',
+    const targetMode = modeOverride ?? sshMode;
+    const updatedProfile = buildCurrentModeProfile({
+      host: nextHost,
+      portText: nextPort,
+      username: nextUser,
+      password: nextPassword !== undefined ? nextPassword : password,
       useAppKey,
+      privateKeyPath: useAppKey ? '' : undefined,
+      privateKeyName: useAppKey ? '' : undefined,
+    });
+    const nextProfiles: Record<SshConnMode, SshModeProfile> = {
+      ...sshProfiles,
+      [targetMode]: updatedProfile,
     };
-    void setAppPrefsJson(PREFS_KEY_SSH, JSON.stringify(payload)).catch(() => {});
+    setSshProfiles(nextProfiles);
+    saveAllSshPrefs(targetMode, nextProfiles);
   };
+
+  const handleSwitchSshMode = (nextMode: SshConnMode, customLog?: string) => {
+    // Save current mode's parameters before switching
+    const curProf = buildCurrentModeProfile();
+    const nextProfiles: Record<SshConnMode, SshModeProfile> = {
+      ...sshProfiles,
+      [sshMode]: curProf,
+    };
+    setSshProfiles(nextProfiles);
+    setSshMode(nextMode);
+    const targetProf = nextProfiles[nextMode] || DEFAULT_SSH_PROFILES[nextMode];
+    applyProfileToForm(targetProf, appPrivateKeyPath);
+    saveAllSshPrefs(nextMode, nextProfiles);
+    const labelMap: Record<SshConnMode, string> = {
+      wifi: '车机 Wi-Fi 直连',
+      bridge: '本机授权转发',
+      enet: 'ENET 有线直连',
+    };
+    appendLog(
+      customLog ||
+        `已切换至「${labelMap[nextMode]}」（${targetProf.host}:${targetProf.portText}，${targetProf.useAppKey ? '本机私钥' : targetProf.password ? `已记住${targetProf.password.length}位密码` : '密码模式'}）。`
+    );
+  };
+
+  // Auto-persist edits to the active SSH connection mode (IP, port, username, password, key)
+  useEffect(() => {
+    if (!sshPrefsLoadedRef.current) return;
+    const curProf = buildCurrentModeProfile();
+    setSshProfiles((prev) => {
+      const next = { ...prev, [sshMode]: curProf };
+      saveAllSshPrefs(sshMode, next);
+      return next;
+    });
+  }, [host, portText, username, password, privateKeyPath, privateKeyName, sshMode]);
 
   useEffect(() => {
     let mounted = true;
@@ -236,32 +349,80 @@ function InstallerScreen() {
       })
       .catch(() => {});
 
-    // Load app ECDSA key and restore saved SSH & custom program profiles
+    // Load app ECDSA key and restore per-mode saved SSH & custom program profiles
     Promise.all([
       getOrCreateAppSshKey(false).catch(() => null),
+      getAppPrefsJson(PREFS_KEY_SSH_V2).catch(() => ''),
       getAppPrefsJson(PREFS_KEY_SSH).catch(() => ''),
       getAppPrefsJson(PREFS_KEY_PROGRAMS).catch(() => ''),
-    ]).then(([kp, sshJson, progJson]) => {
+    ]).then(([kp, sshV2Json, sshV1Json, progJson]) => {
       if (!mounted) return;
+      const builtInPriv = kp?.privateKeyPath || '';
       if (kp) {
         setAppPublicKey(kp.publicKey);
         setAppPrivateKeyPath(kp.privateKeyPath);
         appendLog(`本机 SSH 公钥已就绪（${kp.algorithm}）。`);
       }
-      if (sshJson) {
+
+      let restoredMode: SshConnMode = 'wifi';
+      const restoredProfiles: Record<SshConnMode, SshModeProfile> = {
+        wifi: { ...DEFAULT_SSH_PROFILES.wifi },
+        bridge: { ...DEFAULT_SSH_PROFILES.bridge },
+        enet: { ...DEFAULT_SSH_PROFILES.enet },
+      };
+
+      if (sshV2Json) {
         try {
-          const saved = JSON.parse(sshJson) as SavedSshPrefs;
-          if (saved.host) setHost(saved.host);
-          if (saved.portText) setPortText(saved.portText);
-          if (saved.username) setUsername(saved.username);
-          if (saved.useAppKey && kp?.privateKeyPath) {
-            setPrivateKeyPath(kp.privateKeyPath);
-            setPrivateKeyName('本机内置密钥 (ecdsa-sha2-nistp256)');
+          const savedV2 = JSON.parse(sshV2Json) as SavedSshPrefsV2;
+          if (savedV2?.profiles) {
+            (['wifi', 'bridge', 'enet'] as SshConnMode[]).forEach((m) => {
+              if (savedV2.profiles[m]) {
+                restoredProfiles[m] = {
+                  ...DEFAULT_SSH_PROFILES[m],
+                  ...savedV2.profiles[m],
+                };
+              }
+            });
+          }
+          if (
+            savedV2?.activeMode === 'wifi' ||
+            savedV2?.activeMode === 'bridge' ||
+            savedV2?.activeMode === 'enet'
+          ) {
+            restoredMode = savedV2.activeMode;
           }
         } catch {
           // ignore corrupted json
         }
+      } else if (sshV1Json) {
+        // Migrate legacy single-profile v1.1.0 saved config into the matching mode
+        try {
+          const old = JSON.parse(sshV1Json) as SavedSshPrefs;
+          const h = (old.host || '').trim();
+          const inferred: SshConnMode =
+            h === '127.0.0.1' || h === 'localhost'
+              ? 'bridge'
+              : h.startsWith('172.16.')
+                ? 'wifi'
+                : 'enet';
+          restoredMode = inferred;
+          restoredProfiles[inferred] = {
+            ...DEFAULT_SSH_PROFILES[inferred],
+            host: h || DEFAULT_SSH_PROFILES[inferred].host,
+            portText: old.portText || DEFAULT_SSH_PROFILES[inferred].portText,
+            username: old.username || 'root',
+            useAppKey: Boolean(old.useAppKey),
+          };
+        } catch {
+          // ignore
+        }
       }
+
+      setSshProfiles(restoredProfiles);
+      setSshMode(restoredMode);
+      applyProfileToForm(restoredProfiles[restoredMode], builtInPriv);
+      sshPrefsLoadedRef.current = true;
+
       if (progJson) {
         try {
           const custom = JSON.parse(progJson) as ProgramProfile[];
@@ -914,13 +1075,27 @@ function InstallerScreen() {
         setAppPrivateKeyPath(kp.privateKeyPath);
         priv = kp.privateKeyPath;
       }
-      const nextPort = !portText.trim() || portText.trim() === '22' ? '2222' : portText.trim();
-      setHost('127.0.0.1');
-      setPortText(nextPort);
-      setPrivateKeyPath(priv);
-      setPrivateKeyName('本机内置密钥 (ecdsa-sha2-nistp256)');
-      persistSshPrefs('127.0.0.1', nextPort, username, true);
-      appendLog(`已切换本机授权转发模式（127.0.0.1:${nextPort} + ECDSA 私钥），并已自动记住。`);
+      const savedBridge = sshProfiles.bridge || DEFAULT_SSH_PROFILES.bridge;
+      const nextPort = savedBridge.portText || '2222';
+      const curProf = buildCurrentModeProfile();
+      const updatedBridge: SshModeProfile = {
+        ...savedBridge,
+        host: savedBridge.host || '127.0.0.1',
+        portText: nextPort,
+        useAppKey: true,
+      };
+      const nextProfiles: Record<SshConnMode, SshModeProfile> = {
+        ...sshProfiles,
+        [sshMode]: curProf,
+        bridge: updatedBridge,
+      };
+      setSshProfiles(nextProfiles);
+      setSshMode('bridge');
+      applyProfileToForm(updatedBridge, priv);
+      saveAllSshPrefs('bridge', nextProfiles);
+      appendLog(
+        `已切换本机授权转发模式（${updatedBridge.host}:${nextPort} + ECDSA 私钥），并已独立记住各模式参数。`
+      );
     } catch (err: unknown) {
       appendLog(`切换本机转发失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1799,7 +1974,38 @@ function InstallerScreen() {
   const renderHeadUnitTab = () => (
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
       <View style={styles.card}>
-        <Text style={styles.cardTitle}>车机 SSH 连接（自动记住上次模式）</Text>
+        <Text style={styles.cardTitle}>车机 SSH 连接（按连接方式自动记忆 IP 与密码）</Text>
+        <View style={[styles.segBar, { marginBottom: 10 }]}>
+          <TouchableOpacity
+            style={[styles.segItem, sshMode === 'wifi' && styles.segItemActive]}
+            onPress={() => handleSwitchSshMode('wifi')}
+          >
+            <Text style={[styles.segText, sshMode === 'wifi' && styles.segTextActive]}>
+              车机 Wi-Fi
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.segItem, sshMode === 'bridge' && styles.segItemActive]}
+            onPress={() => void handleUseLocalBridgeMode()}
+          >
+            <Text style={[styles.segText, sshMode === 'bridge' && styles.segTextActive]}>
+              本机转发
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.segItem, sshMode === 'enet' && styles.segItemActive]}
+            onPress={() => handleSwitchSshMode('enet')}
+          >
+            <Text style={[styles.segText, sshMode === 'enet' && styles.segTextActive]}>
+              ENET 有线
+            </Text>
+          </TouchableOpacity>
+        </View>
+        {sshMode === 'wifi' ? (
+          <Text style={[styles.hint, { marginTop: 0, marginBottom: 8 }]}>
+            已支持开 4G/5G 流量直接走车机 Wi-Fi 通道，无需关闭移动数据（需在中控屏「CarLife+ → 设置」勾选 Wi-Fi SSH 开关）。
+          </Text>
+        ) : null}
         <View style={styles.row}>
           <View style={{ flex: 2, marginRight: 8 }}>
             <Text style={styles.label}>车机地址</Text>

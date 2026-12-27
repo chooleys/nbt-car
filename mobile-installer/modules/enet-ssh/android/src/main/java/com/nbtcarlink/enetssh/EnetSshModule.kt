@@ -65,6 +65,7 @@ class EnetSshModule : Module() {
     )
     // Standard BMW ZGW / ENET UDP identification request payload on UDP port 6811
     private val BMW_ENET_DISCOVERY_PAYLOAD = byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x00, 0x11)
+    private val PROCESS_BIND_LOCK = Any()
   }
 
   private data class RouteCandidate(
@@ -588,7 +589,9 @@ class EnetSshModule : Module() {
           remoteFilePath
         }
 
-        val (session, iface) = openBestSshSession(parsed)
+        val lease = openBestSshSession(parsed)
+        val session = lease.session
+        val iface = lease.ifaceLabel
         var sftp: ChannelSftp? = null
         var execCh: ChannelExec? = null
         try {
@@ -633,7 +636,7 @@ class EnetSshModule : Module() {
         } finally {
           sftp?.disconnect()
           execCh?.disconnect()
-          if (session.isConnected) session.disconnect()
+          lease.cleanup()
         }
       } catch (e: Exception) {
         throw CodedException("ERR_SFTP_UPLOAD", formatFriendlySshError(e), e)
@@ -715,7 +718,9 @@ class EnetSshModule : Module() {
         runSshCommand(parsed, wrapForHuOmap(mkdirScript))
 
         // Upload every file cleanly over one reused SFTP session (with exec-stream fallback)
-        val (session, iface) = openBestSshSession(parsed)
+        val lease = openBestSshSession(parsed)
+        val session = lease.session
+        val iface = lease.ifaceLabel
         var sftp: ChannelSftp? = null
         var totalBytes = 0L
         var mode = "sftp"
@@ -766,7 +771,7 @@ class EnetSshModule : Module() {
           )
         } finally {
           sftp?.disconnect()
-          if (session.isConnected) session.disconnect()
+          lease.cleanup()
         }
       } catch (e: Exception) {
         throw CodedException("ERR_BUNDLE_UPLOAD", formatFriendlySshError(e), e)
@@ -956,17 +961,75 @@ class EnetSshModule : Module() {
   }
 
   private fun selectBestRouteForHost(host: String): RouteCandidate {
-    val routes = enumerateCandidateRoutes(waitForEthernetMs = 2000)
+    // Fast path: check already-active interfaces immediately without waiting 2s for Ethernet!
+    val immediate = enumerateCandidateRoutes(waitForEthernetMs = 0)
+    immediate.firstOrNull { it.isEthernet && isSameSubnet(it, host) }?.let { return it }
+    immediate.firstOrNull { !it.isEthernet && isSameSubnet(it, host) }?.let { return it }
+
+    val routes = if (immediate.none { it.isEthernet }) {
+      enumerateCandidateRoutes(waitForEthernetMs = 2000)
+    } else {
+      immediate
+    }
     if (routes.isEmpty()) {
-      throw IllegalStateException("未检测到可用有线或 Wi-Fi 网络接口。请插入 Type-C 转 RJ45 网卡并连接宝马 ENET 线。")
+      throw IllegalStateException("未检测到可用有线或 Wi-Fi 网络接口。请连接车机 Wi-Fi 或插入 ENET 网卡。")
     }
 
     // 1. Prefer an Ethernet route whose subnet matches the target host
     routes.firstOrNull { it.isEthernet && isSameSubnet(it, host) }?.let { return it }
-    // 2. Next prefer a Wi-Fi route whose subnet matches (e.g. CarPlay AP 172.16.224.1)
+    // 2. Next prefer a Wi-Fi route whose subnet matches (e.g. wfd0 172.16.222.1 / uap0 172.16.224.1)
     routes.firstOrNull { !it.isEthernet && isSameSubnet(it, host) }?.let { return it }
     // 3. Fallback to first Ethernet route, else first route
     return routes.firstOrNull { it.isEthernet } ?: routes.first()
+  }
+
+  /**
+   * Acquires an active Android ConnectivityManager NetworkCallback lease for non-internet Wi-Fi
+   * so Android 10-15 / ColorOS grants our UID routing access to the car's Wi-Fi (172.16.222.1 / 172.16.224.1)
+   * WITHOUT requiring the user to turn off 4G/5G mobile data!
+   */
+  private fun acquireWifiNetworkLease(
+    cm: ConnectivityManager,
+    route: RouteCandidate
+  ): Pair<Network, () -> Unit> {
+    val latch = CountDownLatch(1)
+    val grantedRef = AtomicReference<Network?>(null)
+    val req = NetworkRequest.Builder()
+      .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+      .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+      .build()
+    val cb = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        val lp = cm.getLinkProperties(network)
+        val hasSameIp = lp?.linkAddresses?.any { it.address == route.localIp } == true
+        if (hasSameIp || grantedRef.get() == null) {
+          grantedRef.set(network)
+          if (hasSameIp) latch.countDown()
+        }
+      }
+    }
+    var registered = false
+    try {
+      cm.requestNetwork(req, cb)
+      registered = true
+      latch.await(450, TimeUnit.MILLISECONDS)
+    } catch (_: Exception) {
+    }
+    val cleanup: () -> Unit = {
+      if (registered) {
+        try {
+          cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+      }
+    }
+    val granted = grantedRef.get()
+    val chosen = if (granted != null && cm.getLinkProperties(granted)?.linkAddresses?.any { it.address == route.localIp } == true) {
+      granted
+    } else {
+      route.network
+    }
+    return Pair(chosen, cleanup)
   }
 
   private fun isSameSubnet(route: RouteCandidate, targetIpStr: String): Boolean {
@@ -1043,13 +1106,88 @@ class EnetSshModule : Module() {
     return found.toList()
   }
 
+  private fun connectSocketOverRoute(
+    cm: ConnectivityManager,
+    route: RouteCandidate,
+    activeNet: Network,
+    host: String,
+    port: Int,
+    timeoutMs: Int
+  ): Socket {
+    // Stage 1: Official Android Network.socketFactory WITHOUT explicit local IP bind
+    // (matches CarLifeBridge.kt — routes cleanly over non-internet Wi-Fi while 4G/5G stays ON!)
+    val stageTimeout = minOf(timeoutMs, 4500)
+    var lastErr: Exception? = null
+    try {
+      val s = activeNet.socketFactory.createSocket()
+      try {
+        s.connect(InetSocketAddress(host, port), stageTimeout)
+        return s
+      } catch (e: Exception) {
+        try { s.close() } catch (_: Exception) {}
+        lastErr = e
+      }
+    } catch (e: Exception) {
+      lastErr = e
+    }
+
+    // Stage 2: Scoped ConnectivityManager.bindProcessToNetwork() workaround for ColorOS / Android 13-15
+    // when Network.bindSocket() returns EPERM on unvalidated Wi-Fi while 4G/5G is default.
+    // Once connected, the socket keeps its Wi-Fi fwmark even after restoring prevNet!
+    try {
+      synchronized(PROCESS_BIND_LOCK) {
+        val prevNet = cm.boundNetworkForProcess
+        val bound = cm.bindProcessToNetwork(activeNet)
+        try {
+          if (bound) {
+            val s = Socket()
+            try {
+              s.connect(InetSocketAddress(host, port), stageTimeout)
+              return s
+            } catch (e: Exception) {
+              try { s.close() } catch (_: Exception) {}
+              lastErr = e
+            }
+          }
+        } finally {
+          cm.bindProcessToNetwork(prevNet)
+        }
+      }
+    } catch (e: Exception) {
+      lastErr = e
+    }
+
+    // Stage 3: Fallback local-IP-bound Socket (works on Ethernet or when cellular is disabled)
+    try {
+      val s = Socket()
+      try {
+        s.bind(InetSocketAddress(route.localIp, 0))
+        s.connect(InetSocketAddress(host, port), stageTimeout)
+        return s
+      } catch (e: Exception) {
+        try { s.close() } catch (_: Exception) {}
+        lastErr = e
+      }
+    } catch (e: Exception) {
+      lastErr = e
+    }
+
+    // Stage 4: Final default Socket attempt
+    val s = Socket()
+    try {
+      s.connect(InetSocketAddress(host, port), stageTimeout)
+      return s
+    } catch (e: Exception) {
+      try { s.close() } catch (_: Exception) {}
+      throw lastErr ?: e
+    }
+  }
+
   private fun probeSshBanner(route: RouteCandidate, host: String, port: Int, timeoutMs: Int): String? {
     var sock: Socket? = null
     return try {
-      sock = route.network.socketFactory.createSocket()
-      sock.bind(InetSocketAddress(route.localIp, 0))
+      sock = connectSocketOverRoute(getConnectivityManager(), route, route.network, host, port, timeoutMs)
       sock.soTimeout = timeoutMs
-      sock.connect(InetSocketAddress(host, port), timeoutMs)
       val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
       val line = reader.readLine()?.trim() ?: ""
       if (line.startsWith("SSH-")) line else ""
@@ -1066,9 +1204,7 @@ class EnetSshModule : Module() {
   private fun probeTcpOpen(route: RouteCandidate, host: String, port: Int, timeoutMs: Int): Boolean {
     var sock: Socket? = null
     return try {
-      sock = route.network.socketFactory.createSocket()
-      sock.bind(InetSocketAddress(route.localIp, 0))
-      sock.connect(InetSocketAddress(host, port), timeoutMs)
+      sock = connectSocketOverRoute(getConnectivityManager(), route, route.network, host, port, timeoutMs)
       true
     } catch (_: Exception) {
       false
@@ -1086,9 +1222,9 @@ class EnetSshModule : Module() {
       msg.contains("Auth fail", ignoreCase = true) || msg.contains("Auth cancel", ignoreCase = true) ->
         "SSH 认证失败，请核对公钥授权状态或车机 root 密码。\n$msg"
       msg.contains("ENETUNREACH", ignoreCase = true) ->
-        "当前有线网卡网段与目标车机 IP 不在同一子网（网络不可达）。若使用直连模式请将手机以太网静态 IP 设为 169.254.1.1（掩码 255.255.0.0），或开启以太网共享后点击“一键自动搜索并连接车机”。"
+        "当前网卡网段与目标车机 IP 不在同一子网（网络不可达）。请确认已连上车机 Wi-Fi 或 ENET 网卡。"
       msg.contains("timed out", ignoreCase = true) || msg.contains("EHOSTUNREACH", ignoreCase = true) ->
-        "连接车机超时。请确认车辆已通电、ENET 线插紧且车机 IP 正确 ($msg)。"
+        "连接车机超时。若走 Wi-Fi SSH 请确认已连车机热点且车机「Wi-Fi SSH 开关」已打开；若走 ENET 请确认网线与 IP 正确 ($msg)。"
       msg.contains("ECONNREFUSED", ignoreCase = true) ->
         "目标地址拒绝了 SSH 端口连接，请确认车机 SSH 或本机转发开关（Let other apps connect）已开启且端口号填写正确 ($msg)。"
       else -> msg
@@ -1121,12 +1257,27 @@ class EnetSshModule : Module() {
     return requireContext().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
   }
 
-  private fun openBestSshSession(parsed: ParsedSshConfig): Pair<Session, String> {
+  private data class SessionLease(
+    val session: Session,
+    val ifaceLabel: String,
+    val cleanup: () -> Unit
+  )
+
+  private fun openBestSshSession(parsed: ParsedSshConfig): SessionLease {
+    val cm = getConnectivityManager()
     val hostClean = parsed.host.trim()
     val isLoopback = hostClean == "127.0.0.1" ||
       hostClean.equals("localhost", ignoreCase = true) ||
       hostClean == "::1"
     val route: RouteCandidate? = if (isLoopback) null else selectBestRouteForHost(hostClean)
+    var wifiLeaseRelease: (() -> Unit)? = null
+    val activeNet: Network? = if (route != null && !route.isEthernet) {
+      val (grantedNet, releaseFn) = acquireWifiNetworkLease(cm, route)
+      wifiLeaseRelease = releaseFn
+      grantedNet
+    } else {
+      route?.network
+    }
     val authTrace = Collections.synchronizedList(mutableListOf<String>())
 
     JSch.setLogger(object : Logger {
@@ -1177,8 +1328,8 @@ class EnetSshModule : Module() {
       session.setUserInfo(PasswordUserInfo(parsed.password))
     }
 
-    if (route != null) {
-      session.setSocketFactory(RouteBoundSocketFactory(route, parsed.timeoutMs))
+    if (route != null && activeNet != null) {
+      session.setSocketFactory(RouteBoundSocketFactory(cm, route, activeNet, parsed.timeoutMs))
     } else {
       session.setSocketFactory(LocalSocketFactory(parsed.timeoutMs))
     }
@@ -1235,16 +1386,25 @@ class EnetSshModule : Module() {
     try {
       session.connect(parsed.timeoutMs)
     } catch (e: Exception) {
+      wifiLeaseRelease?.invoke()
       val traceSummary = if (authTrace.isNotEmpty()) "\n[SSH协商明细]\n" + authTrace.joinToString("\n") else ""
       throw IllegalStateException("${e.message ?: e}$traceSummary", e)
     }
 
     val ifaceLabel = if (route != null) "${route.interfaceName}(${route.localIpStr})" else "本机转发($hostClean)"
-    return Pair(session, ifaceLabel)
+    return SessionLease(session, ifaceLabel) {
+      try {
+        if (session.isConnected) session.disconnect()
+      } catch (_: Exception) {
+      }
+      wifiLeaseRelease?.invoke()
+    }
   }
 
   private fun runSshCommand(parsed: ParsedSshConfig, command: String): Map<String, Any?> {
-    val (session, iface) = openBestSshSession(parsed)
+    val lease = openBestSshSession(parsed)
+    val session = lease.session
+    val iface = lease.ifaceLabel
     var channel: ChannelExec? = null
     try {
       channel = session.openChannel("exec") as ChannelExec
@@ -1269,7 +1429,7 @@ class EnetSshModule : Module() {
       )
     } finally {
       channel?.disconnect()
-      if (session.isConnected) session.disconnect()
+      lease.cleanup()
     }
   }
 
@@ -1372,28 +1532,14 @@ $delim
     override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
   }
 
-  private class RouteBoundSocketFactory(
+  private inner class RouteBoundSocketFactory(
+    private val cm: ConnectivityManager,
     private val route: RouteCandidate,
+    private val activeNet: Network,
     private val connectTimeoutMs: Int
   ) : SocketFactory {
     override fun createSocket(host: String, port: Int): Socket {
-      // Android 13-15 ColorOS can reject Network.socketFactory.createSocket() with EPERM on tethered/AP Wi-Fi;
-      // fall back cleanly to an IP-bound or default Socket so SSH still connects smoothly!
-      val socket = try {
-        val s = route.network.socketFactory.createSocket()
-        s.bind(InetSocketAddress(route.localIp, 0))
-        s
-      } catch (_: Exception) {
-        try {
-          val s = Socket()
-          s.bind(InetSocketAddress(route.localIp, 0))
-          s
-        } catch (_: Exception) {
-          Socket()
-        }
-      }
-      socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
-      return socket
+      return connectSocketOverRoute(cm, route, activeNet, host, port, connectTimeoutMs)
     }
 
     override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
