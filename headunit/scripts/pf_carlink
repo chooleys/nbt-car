@@ -22,8 +22,10 @@ WIFI_SSH_PID="/var/opt/carlink/wifi_sshd.pid"
 WIFI_SSH_CFG="/dev/shmem/carlink_sshd.conf"
 WIFI_SSH_PF="/dev/shmem/pf_carlink-live.conf"
 WIFI_SSH_HDR="# Wi-Fi SSH (NBT-CarLink runtime toggle): wfd0 & uap0 TCP 22"
-WIFI_SSH_R1="pass quick on wfd0 proto tcp from 172.16.222/24 to 172.16.222.1 port 22 keep state"
-WIFI_SSH_R2="pass quick on uap0 proto tcp from 172.16.224/24 to 172.16.224.1 port 22 keep state"
+WIFI_SSH_R1_IN="pass in quick on wfd0 proto tcp from 172.16.222/24 to 172.16.222.1 port 22"
+WIFI_SSH_R1_OUT="pass out quick on wfd0 proto tcp from 172.16.222.1 port 22 to 172.16.222/24"
+WIFI_SSH_R2_IN="pass in quick on uap0 proto tcp from 172.16.224/24 to 172.16.224.1 port 22"
+WIFI_SSH_R2_OUT="pass out quick on uap0 proto tcp from 172.16.224.1 port 22 to 172.16.224/24"
 
 HDR_LINE="# CarLife+ 7Ch + Auto-Discovery Beacon (NBT-CarLink v1.0): uap0 and wfd0"
 R1="pass quick on uap0 proto tcp from 172.16.224/24 to 172.16.224.1 port { 57209, 57219, 7236, 15550, 15551, 19000, 17239, 17240, 18240, 19240, 19241, 19242, 19340, 19440 } keep state"
@@ -94,19 +96,25 @@ apply_live_pf_wifi_ssh() {
             case "$line" in
                 block\ *|block|pass\ *|pass)
                     echo "$WIFI_SSH_HDR"
-                    echo "$WIFI_SSH_R1"
-                    echo "$WIFI_SSH_R2"
+                    echo "$WIFI_SSH_R1_IN"
+                    echo "$WIFI_SSH_R1_OUT"
+                    echo "$WIFI_SSH_R2_IN"
+                    echo "$WIFI_SSH_R2_OUT"
                     inserted=1
                     ;;
             esac
         fi
         echo "$line"
     done < "$PF_PATH" > "$WIFI_SSH_PF"
-    if [ "$inserted" -eq 0 ]; then
-        echo "" >> "$WIFI_SSH_PF"
-        echo "$WIFI_SSH_HDR" >> "$WIFI_SSH_PF"
-        echo "$WIFI_SSH_R1" >> "$WIFI_SSH_PF"
-        echo "$WIFI_SSH_R2" >> "$WIFI_SSH_PF"
+    if ! grep -q "Wi-Fi SSH (NBT-CarLink" "$WIFI_SSH_PF" 2>/dev/null; then
+        {
+            echo ""
+            echo "$WIFI_SSH_HDR"
+            echo "$WIFI_SSH_R1_IN"
+            echo "$WIFI_SSH_R1_OUT"
+            echo "$WIFI_SSH_R2_IN"
+            echo "$WIFI_SSH_R2_OUT"
+        } >> "$WIFI_SSH_PF"
     fi
     if ! "$PFCTL" -n -f "$WIFI_SSH_PF" >/dev/null 2>&1; then
         # Fallback: append at end of pf.conf if early-insert conflicted with macros
@@ -114,8 +122,10 @@ apply_live_pf_wifi_ssh() {
         {
             echo ""
             echo "$WIFI_SSH_HDR"
-            echo "$WIFI_SSH_R1"
-            echo "$WIFI_SSH_R2"
+            echo "$WIFI_SSH_R1_IN"
+            echo "$WIFI_SSH_R1_OUT"
+            echo "$WIFI_SSH_R2_IN"
+            echo "$WIFI_SSH_R2_OUT"
         } >> "$WIFI_SSH_PF"
         "$PFCTL" -n -f "$WIFI_SSH_PF" >/dev/null 2>&1 || return 1
     fi
