@@ -40,6 +40,7 @@ namespace {
 
 static const char* const kHmiLogFile     = "/dev/shmem/nbt-carlink-hmi.log";
 static const char* const kOverlayFile    = "/dev/shmem/nbt-carlink-overlay";
+static const char* const kMediaStateFile = "/dev/shmem/nbt-carlink-media";
 static const char* const kDisableFlag    = "/opt/carlink/app.disable";
 static const char* const kBootGuardFile  = "/var/opt/carlink/hmi_boot_guard";
 static const char* const kAutoStartFlag  = "/var/opt/carlink/auto_start.off";
@@ -72,6 +73,10 @@ static const unsigned kModelAbout     = 37;
 static const unsigned kModelAbout2    = 38;
 static const unsigned kModelAbout3    = 39;
 static const unsigned kModelAbout4    = 42;
+static const unsigned kModelNpTitle   = 44;
+static const unsigned kModelNpArtist  = 45;
+static const unsigned kModelNpAlbum   = 46;
+static const unsigned kModelNpProgress = 47;
 static const unsigned kActPfInstall   = 411;
 static const unsigned kActPfCheck     = 412;
 static const unsigned kActPfUninstall = 413;
@@ -83,6 +88,7 @@ static const unsigned kStateMenu      = 10;
 static const unsigned kStateAbout     = 12;
 static const unsigned kStateProj      = 13;
 static const unsigned kStateSettings  = 14;
+static const unsigned kStateNowPlaying = 15;
 static const unsigned kHandlerFocus   = 1;
 static const unsigned kHandlerVisible = 11;
 
@@ -176,6 +182,9 @@ int  g_last_fuel_r = -1;
 int  g_last_batt   = -1;
 int  g_last_temp   = -9999;
 bool g_about_seeded = false;
+bool g_np_focused = false;
+bool g_np_visible = false;
+char g_np_last[4][224] = {{0}};
 char g_last_pf_msg[96] = "";
 
 void hmi_log(const char* msg) {
@@ -649,6 +658,137 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
     set_model_str(self, kModelAbout4, line4);
 }
 
+void strip_media_line_end(char* s) {
+    if (!s) return;
+    size_t n = std::strlen(s);
+    while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = '\0';
+}
+
+void clean_media_text(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t n = 0;
+    for (size_t i = 0; src[i] != '\0' && n + 1 < cap; ++i) {
+        const unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c < 0x20U || c == 0x7fU) {
+            if (n > 0 && dst[n - 1] != ' ') dst[n++] = ' ';
+        } else {
+            dst[n++] = static_cast<char>(c);
+        }
+    }
+    while (n > 0 && dst[n - 1] == ' ') --n;
+    dst[n] = '\0';
+}
+
+void format_media_time(char* out, size_t cap, unsigned ms) {
+    if (!out || cap == 0) return;
+    const unsigned total = ms / 1000U;
+    const unsigned h = total / 3600U;
+    const unsigned m = (total / 60U) % 60U;
+    const unsigned s = total % 60U;
+    if (h > 0) {
+        std::snprintf(out, cap, "%u:%02u:%02u", h, m, s);
+    } else {
+        std::snprintf(out, cap, "%u:%02u", m, s);
+    }
+}
+
+bool read_media_snapshot(char* state, size_t state_cap,
+                         char* title, size_t title_cap,
+                         char* artist, size_t artist_cap,
+                         char* album, size_t album_cap,
+                         unsigned* position_ms, unsigned* duration_ms) {
+    if (state && state_cap) state[0] = '\0';
+    if (title && title_cap) title[0] = '\0';
+    if (artist && artist_cap) artist[0] = '\0';
+    if (album && album_cap) album[0] = '\0';
+    if (position_ms) *position_ms = 0U;
+    if (duration_ms) *duration_ms = 0U;
+    if (!is_daemon_pid_alive()) return false;
+    FILE* fp = std::fopen(kMediaStateFile, "r");
+    if (!fp) return false;
+    char raw_state[32] = "stopped";
+    char raw_title[256] = "";
+    char raw_artist[256] = "";
+    char raw_album[256] = "";
+    unsigned raw_pos = 0U, raw_dur = 0U;
+    char line[640];
+    while (std::fgets(line, sizeof(line), fp) != nullptr) {
+        strip_media_line_end(line);
+        char* eq = std::strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char* key = line;
+        const char* val = eq + 1;
+        if (std::strcmp(key, "state") == 0) {
+            std::snprintf(raw_state, sizeof(raw_state), "%s", val);
+        } else if (std::strcmp(key, "title") == 0) {
+            std::snprintf(raw_title, sizeof(raw_title), "%s", val);
+        } else if (std::strcmp(key, "artist") == 0) {
+            std::snprintf(raw_artist, sizeof(raw_artist), "%s", val);
+        } else if (std::strcmp(key, "album") == 0) {
+            std::snprintf(raw_album, sizeof(raw_album), "%s", val);
+        } else if (std::strcmp(key, "position_ms") == 0) {
+            raw_pos = static_cast<unsigned>(std::strtoul(val, nullptr, 10));
+        } else if (std::strcmp(key, "duration_ms") == 0) {
+            raw_dur = static_cast<unsigned>(std::strtoul(val, nullptr, 10));
+        }
+    }
+    std::fclose(fp);
+    if (state && state_cap) clean_media_text(state, state_cap, raw_state);
+    if (title && title_cap) clean_media_text(title, title_cap, raw_title);
+    if (artist && artist_cap) clean_media_text(artist, artist_cap, raw_artist);
+    if (album && album_cap) clean_media_text(album, album_cap, raw_album);
+    if (position_ms) *position_ms = raw_pos;
+    if (duration_ms) *duration_ms = raw_dur;
+    return true;
+}
+
+// Refresh the Now Playing page from the daemon's RAM-only snapshot.
+// Only updates HMI text models whose rendered line actually changed.
+void refresh_now_playing_ui(void* self) {
+    if (!self) return;
+    char state[32] = "";
+    char title[224] = "";
+    char artist[224] = "";
+    char album[224] = "";
+    unsigned pos = 0U, dur = 0U;
+    const bool have = read_media_snapshot(state, sizeof(state), title, sizeof(title),
+                                         artist, sizeof(artist), album, sizeof(album), &pos, &dur);
+    char lines[4][224];
+    std::memset(lines, 0, sizeof(lines));
+    if (!have || title[0] == '\0') {
+        std::snprintf(lines[0], sizeof(lines[0]), "No media info");
+    } else {
+        std::snprintf(lines[0], sizeof(lines[0]), "%s", title);
+        if (artist[0]) std::snprintf(lines[1], sizeof(lines[1]), "%s", artist);
+        if (album[0]) std::snprintf(lines[2], sizeof(lines[2]), "%s", album);
+        const char* state_word = "Stopped";
+        if (std::strcmp(state, "playing") == 0) state_word = "Playing";
+        else if (std::strcmp(state, "paused") == 0) state_word = "Paused";
+        char cur[32], total[32];
+        format_media_time(cur, sizeof(cur), pos);
+        if (dur > 0U) {
+            format_media_time(total, sizeof(total), dur);
+            std::snprintf(lines[3], sizeof(lines[3]), "%s  %s / %s", state_word, cur, total);
+        } else {
+            std::snprintf(lines[3], sizeof(lines[3]), "%s  %s", state_word, cur);
+        }
+    }
+    static const unsigned kModels[4] = {kModelNpTitle, kModelNpArtist, kModelNpAlbum, kModelNpProgress};
+    for (unsigned i = 0; i < 4U; ++i) {
+        if (std::strcmp(g_np_last[i], lines[i]) != 0) {
+            set_model_str(self, kModels[i], lines[i]);
+            std::snprintf(g_np_last[i], sizeof(g_np_last[i]), "%s", lines[i]);
+        }
+    }
+}
+
+void reset_now_playing_cache() {
+    for (unsigned i = 0; i < 4U; ++i) g_np_last[i][0] = '\0';
+}
+
 void run_pf_action(void* self, const char* arg, const char* label) {
     char cmd[160];
     std::snprintf(cmd, sizeof(cmd), "/opt/carlink/pf_carlink %s 2>&1", arg);
@@ -855,6 +995,37 @@ bool on_about_focus(void* self, const void* parcel) {
         }
         clear_boot_guard();
         refresh_about_ui(self);
+    }
+    return true;
+}
+
+bool on_now_playing_focus(void* self, const void* parcel) {
+    bool focused = true;
+    if (g_api.parcel_read_bool && parcel) {
+        g_api.parcel_read_bool(parcel, &focused);
+    }
+    g_np_focused = focused;
+    if (focused) {
+        if (self && g_api.trigger_event && is_overlay_streaming()) {
+            g_api.trigger_event(self, kEventShowProj);
+            return true;
+        }
+        clear_boot_guard();
+        reset_now_playing_cache();
+        refresh_now_playing_ui(self);
+    }
+    return true;
+}
+
+bool on_now_playing_visible(void* self, const void* parcel) {
+    bool visible = false;
+    if (g_api.parcel_read_bool && parcel) {
+        g_api.parcel_read_bool(parcel, &visible);
+    }
+    g_np_visible = visible;
+    if (visible) {
+        reset_now_playing_cache();
+        refresh_now_playing_ui(self);
     }
     return true;
 }
@@ -1115,6 +1286,9 @@ void poll_runnable_tick(void* /*r*/) {
         g_about_seeded = true;
         refresh_about_ui(g_app, true);
     }
+    if (g_np_focused || g_np_visible) {
+        refresh_now_playing_ui(g_app);
+    }
 
     const bool streaming = is_overlay_streaming();
     if (streaming && !g_was_streaming) {
@@ -1184,6 +1358,9 @@ void reg_action(void* self, unsigned id, bool (*fn)(void*, const void*)) {
 
 bool app_on_init(void* self) {
     hmi_log("app_on_init invoked by HmiMain3D (v0.9.2 safe)");
+    g_np_focused = false;
+    g_np_visible = false;
+    reset_now_playing_cache();
     reg_action(self, kActStart,       &on_act_start);
     reg_action(self, kActStop,        &on_act_stop);
     reg_action(self, kActRestart,     &on_act_restart);
@@ -1212,6 +1389,10 @@ bool app_on_init(void* self) {
         BmwActionDelegate d_about = {self, &on_about_focus};
         g_api.add_handler2(self, kStateAbout, kHandlerFocus, &d_about);
         g_api.add_handler2(self, kStateAbout, kHandlerVisible, &d_about);
+        BmwActionDelegate d_np = {self, &on_now_playing_focus};
+        g_api.add_handler2(self, kStateNowPlaying, kHandlerFocus, &d_np);
+        BmwActionDelegate d_np_vis = {self, &on_now_playing_visible};
+        g_api.add_handler2(self, kStateNowPlaying, kHandlerVisible, &d_np_vis);
     }
 
     // Keep app_on_init minimal & synchronous-safe:
@@ -1244,6 +1425,8 @@ void app_on_error(void* /*self*/, unsigned code, const BmwBasicString* text) {
 void app_on_finalize(void* self) {
     hmi_log("app_on_finalize invoked");
     g_finalized = true;
+    g_np_focused = false;
+    g_np_visible = false;
     if (g_ipc_fd >= 0) {
         ::close(g_ipc_fd);
         g_ipc_fd = -1;
