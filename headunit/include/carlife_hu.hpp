@@ -1,5 +1,6 @@
 #pragma once
 
+#include "carlife_media_info.hpp"
 #include "carlink_ipc.hpp"
 #include "rtp_ts_demuxer.hpp"
 
@@ -102,6 +103,15 @@ struct CarlifeHuCallbacks {
 
     // CarLife+ Cruise / Navigation Speed-Camera & Speed-Limit Guidance (0x10047 CarlifeNaviAssitantGuideInfo)
     std::function<void(const CarlifeNaviAssistInfo& info)>    on_navi_assist_info;
+
+    // CarLife+ media metadata (0x10035 / 65589). Optional: not every phone sends it.
+    std::function<void(const CarlifeMediaInfo&)>              on_media_info;
+
+    // CarLife+ playback position (0x10036 / 65590), milliseconds.
+    std::function<void(uint32_t position_ms)>                 on_media_progress;
+
+    // Media channel play/pause/stop state (0x30001/2/3/4/6).
+    std::function<void(CarlifeMediaPlayState)>                on_media_play_state;
 };
 
 /**

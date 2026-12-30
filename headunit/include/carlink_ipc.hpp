@@ -17,6 +17,8 @@ static const char* kShmemDayNight   = "/dev/shmem/nbt-carlink-daynight";
 static const char* kShmemFuel       = "/dev/shmem/nbt-carlink-fuel";
 static const char* kShmemBattery    = "/dev/shmem/nbt-carlink-battery";
 static const char* kShmemTemp       = "/dev/shmem/nbt-carlink-temp";
+// PCM/A2I now-playing snapshot for the HMI plugin (PR1/PR2; RAM-only, line-oriented key=value).
+static const char* kShmemMediaFile  = "/dev/shmem/nbt-carlink-media";
 
 // HMI <-> Daemon IPC opcodes (binary fixed header + payload over AF_UNIX)
 enum IpcOpcode : uint16_t {

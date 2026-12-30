@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -69,6 +70,158 @@ void push_hmi_status(int hmi_fd, carlink::SessionState st, const std::string& in
         msg.payload_len = static_cast<uint16_t>(copy_len);
     }
     send_all(hmi_fd, reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+}
+
+struct MediaState {
+    pthread_mutex_t mu;
+    bool        has_title;
+    bool        has_artist;
+    bool        has_album;
+    bool        has_duration;
+    std::string title;
+    std::string artist;
+    std::string album;
+    uint32_t    duration_ms;
+    uint32_t    position_ms;
+    int         play_state;
+
+    MediaState()
+        : has_title(false),
+          has_artist(false),
+          has_album(false),
+          has_duration(false),
+          duration_ms(0),
+          position_ms(0),
+          play_state(carlink::protocol::CARLIFE_MEDIA_STOPPED) {
+        pthread_mutex_init(&mu, nullptr);
+    }
+};
+
+MediaState g_media_state;
+
+const char* media_state_name(int state) {
+    if (state == carlink::protocol::CARLIFE_MEDIA_PLAYING) return "playing";
+    if (state == carlink::protocol::CARLIFE_MEDIA_PAUSED) return "paused";
+    return "stopped";
+}
+
+void media_write_locked() {
+    FILE* fp = std::fopen(carlink::kShmemMediaFile, "w");
+    if (!fp) return;
+    std::fprintf(fp, "state=%s\n", media_state_name(g_media_state.play_state));
+    std::fprintf(fp, "title=%s\n", g_media_state.has_title ? g_media_state.title.c_str() : "");
+    std::fprintf(fp, "artist=%s\n", g_media_state.has_artist ? g_media_state.artist.c_str() : "");
+    std::fprintf(fp, "album=%s\n", g_media_state.has_album ? g_media_state.album.c_str() : "");
+    std::fprintf(fp, "position_ms=%u\n", static_cast<unsigned>(g_media_state.position_ms));
+    std::fprintf(fp, "duration_ms=%u\n", static_cast<unsigned>(g_media_state.duration_ms));
+    std::fclose(fp);
+}
+
+void media_clear() {
+    pthread_mutex_lock(&g_media_state.mu);
+    g_media_state.has_title = g_media_state.has_artist = g_media_state.has_album = g_media_state.has_duration = false;
+    g_media_state.title.clear();
+    g_media_state.artist.clear();
+    g_media_state.album.clear();
+    g_media_state.duration_ms = g_media_state.position_ms = 0U;
+    g_media_state.play_state = carlink::protocol::CARLIFE_MEDIA_STOPPED;
+    media_write_locked();
+    pthread_mutex_unlock(&g_media_state.mu);
+}
+
+void media_info_update(const carlink::protocol::CarlifeMediaInfo& info) {
+    bool title_changed = false;
+    std::string new_title, new_artist, new_album;
+    uint32_t new_duration = 0U;
+    pthread_mutex_lock(&g_media_state.mu);
+    bool changed = false;
+    if (info.has_title) {
+        if (info.title.empty()) {
+            if (g_media_state.has_title && !g_media_state.title.empty()) {
+                g_media_state.title.clear();
+                g_media_state.artist.clear();
+                g_media_state.album.clear();
+                g_media_state.has_title = g_media_state.has_artist = g_media_state.has_album = false;
+                g_media_state.duration_ms = g_media_state.position_ms = 0U;
+                g_media_state.has_duration = false;
+                changed = true;
+                title_changed = true;
+            }
+        } else if (!g_media_state.has_title || info.title != g_media_state.title) {
+            g_media_state.title = info.title;
+            g_media_state.has_title = true;
+            g_media_state.artist = info.has_artist ? info.artist : std::string();
+            g_media_state.has_artist = info.has_artist;
+            g_media_state.album = info.has_album ? info.album : std::string();
+            g_media_state.has_album = info.has_album;
+            g_media_state.duration_ms = 0U;
+            g_media_state.position_ms = 0U;
+            g_media_state.has_duration = false;
+            changed = true;
+            title_changed = true;
+            new_title = g_media_state.title;
+            new_artist = g_media_state.artist;
+            new_album = g_media_state.album;
+        } else {
+            if (info.has_artist && (!g_media_state.has_artist || info.artist != g_media_state.artist)) {
+                g_media_state.artist = info.artist;
+                g_media_state.has_artist = true;
+                changed = true;
+            }
+            if (info.has_album && (!g_media_state.has_album || info.album != g_media_state.album)) {
+                g_media_state.album = info.album;
+                g_media_state.has_album = true;
+                changed = true;
+            }
+        }
+    } else if (g_media_state.has_title) {
+        // A partial update (for example cover-only) must not blank the known text.
+        if (info.has_artist && (!g_media_state.has_artist || info.artist != g_media_state.artist)) {
+            g_media_state.artist = info.artist;
+            g_media_state.has_artist = true;
+            changed = true;
+        }
+        if (info.has_album && (!g_media_state.has_album || info.album != g_media_state.album)) {
+            g_media_state.album = info.album;
+            g_media_state.has_album = true;
+            changed = true;
+        }
+    }
+    if (info.has_duration && (!g_media_state.has_duration || info.duration_ms != g_media_state.duration_ms)) {
+        g_media_state.duration_ms = info.duration_ms;
+        g_media_state.has_duration = true;
+        changed = true;
+    }
+    new_duration = g_media_state.duration_ms;
+    if (changed) media_write_locked();
+    pthread_mutex_unlock(&g_media_state.mu);
+    if (title_changed) {
+        if (new_title.empty()) {
+            std::printf("[MEDIA] now-playing cleared\n");
+        } else {
+            std::printf("[MEDIA] now playing: %s | %s | %s (duration %u ms)\n",
+                        new_title.c_str(), new_artist.c_str(), new_album.c_str(),
+                        static_cast<unsigned>(new_duration));
+        }
+    }
+}
+
+void media_progress_update(uint32_t position_ms) {
+    pthread_mutex_lock(&g_media_state.mu);
+    if (g_media_state.position_ms != position_ms) {
+        g_media_state.position_ms = position_ms;
+        media_write_locked();
+    }
+    pthread_mutex_unlock(&g_media_state.mu);
+}
+
+void media_play_state_update(carlink::protocol::CarlifeMediaPlayState state) {
+    pthread_mutex_lock(&g_media_state.mu);
+    if (g_media_state.play_state != static_cast<int>(state)) {
+        g_media_state.play_state = static_cast<int>(state);
+        media_write_locked();
+    }
+    pthread_mutex_unlock(&g_media_state.mu);
 }
 
 } // namespace
@@ -267,11 +420,17 @@ int main(int argc, char** argv) {
     // Forward pointer so CarLife+ nav & disconnect callbacks can update/clear BMW 6WA cluster
     carlink::BmwInputManager* bmw_input_ptr = nullptr;
 
+    // Clear any stale now-playing snapshot from a previous daemon run.
+    ::unlink(carlink::kShmemMediaFile);
+
     // Start Zero-Hardware Wireless CarLife+ 7-Channel HU Receiver (Auto-Connect + Beacon :17239)
     carlink::protocol::CarlifeHuCallbacks carlife_cbs;
     carlife_cbs.on_state_changed = [&hmi_fd, &session_state, &video_renderer, &bmw_audio, &set_projection_visible, &rvc_preempted, &hmi_foreground, &bmw_input_ptr, &cfg](
                                        carlink::SessionState st, const std::string& info) {
         session_state = st;
+        if (st == carlink::STATE_WIFI_HANDOVER || st == carlink::STATE_IDLE) {
+            media_clear();
+        }
         push_hmi_status(hmi_fd, st, info);
         if (st == carlink::STATE_STREAMING) {
             bmw_audio.on_session_started();
@@ -307,6 +466,15 @@ int main(int argc, char** argv) {
     };
     carlife_cbs.on_media_audio_pcm = [&bmw_audio](const uint8_t* pcm, size_t len) {
         bmw_audio.feed_media_pcm(pcm, len);
+    };
+    carlife_cbs.on_media_info = [](const carlink::protocol::CarlifeMediaInfo& info) {
+        media_info_update(info);
+    };
+    carlife_cbs.on_media_progress = [](uint32_t position_ms) {
+        media_progress_update(position_ms);
+    };
+    carlife_cbs.on_media_play_state = [](carlink::protocol::CarlifeMediaPlayState state) {
+        media_play_state_update(state);
     };
     carlife_cbs.on_tts_audio_init = [&bmw_audio](uint32_t rate, uint32_t ch, uint32_t bits) {
         bmw_audio.configure_tts(rate, ch, bits);
@@ -602,5 +770,6 @@ int main(int argc, char** argv) {
     ::close(ipc_listen_fd);
     ::unlink(sock_path);
     ::unlink(carlink::kPidFilePath);
+    ::unlink(carlink::kShmemMediaFile);
     return 0;
 }
