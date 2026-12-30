@@ -189,8 +189,14 @@ function InstallerScreen() {
   const [shellOutput, setShellOutput] = useState('');
 
   const [logs, setLogs] = useState<string[]>([
-    `[${localTimeStr()}] 已就绪（v1.2.0）：支持开流量直连车机 Wi-Fi SSH + 分模式记忆 IP/端口/密码！`,
+    `[${localTimeStr()}] 已就绪（v1.3.0）：GPL-3.0 免费开源（github.com/chooleys/nbt-car），严禁倒卖，如付费购买请退款！已内置官方 ECDSA 验签。`,
   ]);
+
+  const formatSigLabel = (st?: string): string => {
+    if (st === 'verified') return '官方原版已验签';
+    if (st === 'invalid') return '⛔ 签名校验失败（疑似篡改）';
+    return '未签名（旧版/第三方）';
+  };
 
   const appendLog = (line: string) => {
     setLogs((prev) => [`[${localTimeStr()}] ${line}`, ...prev]);
@@ -806,7 +812,8 @@ function InstallerScreen() {
         rel.name,
         asset.name,
         asset.browserDownloadUrl,
-        repo
+        repo,
+        asset.sigDownloadUrl || ''
       );
       const cached = await listLocalPackages();
       setLocalPackages(cached);
@@ -820,14 +827,19 @@ function InstallerScreen() {
                 ...r,
                 assets: r.assets.map((a) =>
                   a.name === asset.name
-                    ? { ...a, isDownloaded: true, localPath: res.localPath }
+                    ? {
+                        ...a,
+                        isDownloaded: true,
+                        localPath: res.localPath,
+                        sigStatus: res.sigStatus,
+                      }
                     : a
                 ),
               }
         ),
       }));
       appendLog(
-        `下载校验完成：${rel.tagName} (${(res.size / 1024).toFixed(1)} KB, SHA256=${res.sha256.slice(0, 12)}...)`
+        `下载校验完成：${rel.tagName} (${(res.size / 1024).toFixed(1)} KB, ${formatSigLabel(res.sigStatus)}, SHA256=${res.sha256.slice(0, 12)}...)`
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -894,14 +906,7 @@ function InstallerScreen() {
     }
   };
 
-  const handleFlashLocalPackage = async (pkg: LocalCachedPackage) => {
-    if (
-      (pkg.repoSlug || 'chooleys/nbt-car') === 'chooleys/nbt-car' &&
-      (pkg.tagName === 'v0.9.1' || pkg.fileName.includes('v0.9.1'))
-    ) {
-      Alert.alert('已拦截问题版本 v0.9.1', '请删除该缓存并刷入 v0.9.2 及以上安全版本。');
-      return;
-    }
+  const executeFlashLocalPackage = async (pkg: LocalCachedPackage) => {
     setLoading(true);
     try {
       const isCarlink = (pkg.repoSlug || 'chooleys/nbt-car') === 'chooleys/nbt-car';
@@ -917,6 +922,36 @@ function InstallerScreen() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleFlashLocalPackage = async (pkg: LocalCachedPackage) => {
+    const isOfficialRepo = (pkg.repoSlug || 'chooleys/nbt-car') === 'chooleys/nbt-car';
+    if (
+      isOfficialRepo &&
+      (pkg.tagName === 'v0.9.1' || pkg.fileName.includes('v0.9.1'))
+    ) {
+      Alert.alert('已拦截问题版本 v0.9.1', '请删除该缓存并刷入 v0.9.2 及以上安全版本。');
+      return;
+    }
+    if (pkg.sigStatus === 'invalid') {
+      Alert.alert(
+        '⛔ 官方数字签名校验失败',
+        '该离线包与官方公钥签名不匹配，文件可能已被第三方篡改或损坏！为保护车机安全，已禁止刷入，请删除后从官方源重新下载。'
+      );
+      return;
+    }
+    if (isOfficialRepo && pkg.sigStatus !== 'verified') {
+      Alert.alert(
+        '⚠️ 未检测到官方数字签名',
+        `版本 ${pkg.tagName} 为旧版（v1.3.3 之前）或非官方签名包。如确定来源可信可继续刷入，建议优先使用带「官方原版已验签」标识的 v1.3.3+ 版本。`,
+        [
+          { text: '取消', style: 'cancel' },
+          { text: '仍要刷入', style: 'destructive', onPress: () => void executeFlashLocalPackage(pkg) },
+        ]
+      );
+      return;
+    }
+    await executeFlashLocalPackage(pkg);
   };
 
   const handleDeleteLocalPackage = async (pkg: LocalCachedPackage) => {
@@ -1790,6 +1825,26 @@ function InstallerScreen() {
                       </Text>
                       <Text style={styles.pkgDate}>{(pkg.size / 1024).toFixed(1)} KB</Text>
                     </View>
+                    <Text
+                      style={[
+                        styles.assetMeta,
+                        {
+                          color:
+                            pkg.sigStatus === 'verified'
+                              ? '#34d399'
+                              : pkg.sigStatus === 'invalid'
+                                ? '#f87171'
+                                : '#fbbf24',
+                          fontWeight: '600',
+                        },
+                      ]}
+                    >
+                      {pkg.sigStatus === 'verified'
+                        ? '✓ 官方原版已验签 (ECDSA P-256)'
+                        : pkg.sigStatus === 'invalid'
+                          ? '⛔ 签名校验失败（疑似篡改）'
+                          : '⚠ 未签名（旧版或第三方源）'}
+                    </Text>
                     {pkg.sha256 ? (
                       <Text style={styles.assetMeta}>SHA256: {pkg.sha256.slice(0, 16)}...</Text>
                     ) : null}
@@ -1873,7 +1928,12 @@ function InstallerScreen() {
                           </Text>
                           <Text style={styles.assetMeta}>
                             {(asset.size / 1024).toFixed(1)} KB
-                            {asset.isDownloaded ? ' · 已下载到本地' : ''}
+                            {asset.hasSignature ? ' · 含官方签名' : ''}
+                            {asset.isDownloaded
+                              ? asset.sigStatus === 'verified'
+                                ? ' · 已验签'
+                                : ' · 已下载'
+                              : ''}
                           </Text>
                         </View>
                         <TouchableOpacity
@@ -1949,6 +2009,28 @@ function InstallerScreen() {
                     ? `版本 ${bundleVersion}（${(bundleInfo.size / 1024).toFixed(1)} KB）`
                     : `未含 QNX 编译产物（${bundleVersion}）`}
               </Text>
+              {bundleInfo?.available ? (
+                <Text
+                  style={[
+                    styles.assetMeta,
+                    {
+                      color:
+                        bundleInfo.sigStatus === 'verified'
+                          ? '#34d399'
+                          : bundleInfo.sigStatus === 'invalid'
+                            ? '#f87171'
+                            : '#fbbf24',
+                      fontWeight: '600',
+                    },
+                  ]}
+                >
+                  {bundleInfo.sigStatus === 'verified'
+                    ? '✓ 内置包已通过官方 ECDSA 数字验签'
+                    : bundleInfo.sigStatus === 'invalid'
+                      ? '⛔ 内置包签名异常（请勿使用非官方修改版 APK）'
+                      : '⚠ 内置包未签名'}
+                </Text>
+              ) : null}
               {bundleInfo?.sha256 ? (
                 <Text style={styles.assetMeta}>SHA256: {bundleInfo.sha256.slice(0, 16)}...</Text>
               ) : null}
@@ -2271,7 +2353,7 @@ function InstallerScreen() {
             宝马车机部署助手
           </Text>
           <Text style={styles.subtitle} numberOfLines={1}>
-            v1.1.0 • CarLife+ 无感互联 • 通用 QNX 车机部署
+            v1.3.0 • GPL-3.0 免费开源 · 严禁倒卖 · 官方验签
           </Text>
         </View>
         <View style={styles.topPills}>

@@ -27,6 +27,11 @@ int create_ipc_listen_fd(const char* sock_path);
 
 namespace {
 
+__attribute__((used))
+static const char kGplAttribution[] =
+    "NBT-CarLink (GPL-3.0 Free/Open-Source) | Official: https://github.com/chooleys/nbt-car | "
+    "WARNING: Free software - NOT FOR SALE. If you paid for this software, you were scammed.";
+
 volatile sig_atomic_t g_running = 1;
 
 void on_signal(int signo) {
@@ -112,7 +117,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--verbose") == 0) {
             verbose_log = true;
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.3.2-id6-universal (QNX 6.5.0 armv7 | Production ZeroLog+SelfHeal+WifiSSH)\n");
+            std::printf("nbt-carlinkd 1.3.3-id6-universal (QNX 6.5.0 armv7 | GPL-3.0 Free/Open-Source | github.com/chooleys/nbt-car | NOT FOR SALE)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -214,7 +219,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.3.2-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d wifiSsh=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.3.3-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d wifiSsh=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
                 cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
                 cfg.auto_start_fullscreen, cfg.auto_day_night, cfg.wifi_ssh_enable);

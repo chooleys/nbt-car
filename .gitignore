@@ -8,6 +8,8 @@
 .env
 .env.*
 *.pem
+!signing/official-public.pem
+*signing-key*
 *_id_ecdsa*
 *_id_ed25519*
 github_token.txt
@@ -26,6 +28,7 @@ npm-debug.log*
 headunit/build*/
 headunit/dist*/
 headunit/nbt-carlink-qnx-armv7.tar.gz
+headunit/nbt-carlink-qnx-armv7.tar.gz.sig
 
 # OS / IDE junk
 .DS_Store

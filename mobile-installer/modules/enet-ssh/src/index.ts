@@ -81,11 +81,14 @@ export interface HeadUnitStatus {
   rawStderr: string;
 }
 
+export type SignatureStatus = 'verified' | 'invalid' | 'unsigned';
+
 export interface BundledPayloadInfo {
   available: boolean;
   assetName: string;
   size: number;
   sha256: string;
+  sigStatus?: SignatureStatus;
   metaJson: string;
 }
 
@@ -165,6 +168,9 @@ export interface GitHubReleaseAsset {
   name: string;
   size: number;
   browserDownloadUrl: string;
+  sigDownloadUrl?: string;
+  hasSignature?: boolean;
+  sigStatus?: SignatureStatus;
   isDownloaded: boolean;
   localPath: string;
 }
@@ -188,6 +194,7 @@ export interface LocalCachedPackage {
   repoSlug?: string;
   size: number;
   sha256: string;
+  sigStatus?: SignatureStatus;
   downloadedAt: number;
 }
 
@@ -219,6 +226,15 @@ interface EnetSshNativeModule {
     assetName: string,
     browserDownloadUrl: string
   ): Promise<LocalCachedPackage & { downloaded: boolean }>;
+  downloadGitHubReleaseAssetWithSig?(
+    repoSlug: string,
+    tagName: string,
+    releaseName: string,
+    assetName: string,
+    browserDownloadUrl: string,
+    sigDownloadUrl: string
+  ): Promise<LocalCachedPackage & { downloaded: boolean }>;
+  verifyLocalPackageSignature?(localPath: string): Promise<SignatureStatus>;
   getAppPrefsJson?(key: string): Promise<string>;
   setAppPrefsJson?(key: string, value: string): Promise<boolean>;
   listLocalPackages(): Promise<LocalCachedPackage[]>;
@@ -375,9 +391,20 @@ export function downloadGitHubReleaseAsset(
   releaseName: string,
   assetName: string,
   browserDownloadUrl: string,
-  repoSlug?: string
+  repoSlug?: string,
+  sigDownloadUrl?: string
 ): Promise<LocalCachedPackage & { downloaded: boolean }> {
   const mod = ensureModule();
+  if (typeof mod.downloadGitHubReleaseAssetWithSig === 'function') {
+    return mod.downloadGitHubReleaseAssetWithSig(
+      (repoSlug || 'chooleys/nbt-car').trim(),
+      tagName,
+      releaseName,
+      assetName,
+      browserDownloadUrl,
+      (sigDownloadUrl || '').trim()
+    );
+  }
   if (repoSlug && repoSlug.trim() && typeof mod.downloadGitHubReleaseAssetForRepo === 'function') {
     return mod.downloadGitHubReleaseAssetForRepo(
       repoSlug.trim(),
@@ -393,6 +420,14 @@ export function downloadGitHubReleaseAsset(
     assetName,
     browserDownloadUrl
   );
+}
+
+export async function verifyLocalPackageSignature(localPath: string): Promise<SignatureStatus> {
+  const mod = ensureModule();
+  if (typeof mod.verifyLocalPackageSignature === 'function') {
+    return mod.verifyLocalPackageSignature(localPath);
+  }
+  return 'unsigned';
 }
 
 export async function getAppPrefsJson(key: string): Promise<string> {

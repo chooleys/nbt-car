@@ -3,12 +3,16 @@
 > **宝马 NBT EVO（ID5 / ID6）原生无线 CarLife+ 车联套件 & 通用 QNX 车机部署助手**
 
 [![Head-Unit Release](https://img.shields.io/github/v/release/chooleys/nbt-car?label=Head-Unit&color=1d4ed8)](https://github.com/chooleys/nbt-car/releases)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-BMW%20NBT%20EVO%20ID5%2FID6%20(QNX%206.5%20ARMv7)-0f172a)](https://github.com/chooleys/nbt-car)
 [![Wireless](https://img.shields.io/badge/Mode-Zero--Hardware%205GHz%20Wi--Fi-16a34a)](https://github.com/chooleys/nbt-car)
-[![Android App](https://img.shields.io/badge/Android-Deployer%20App%20v1.2.0-7c3aed)](https://github.com/chooleys/nbt-car/releases/tag/app-v1.2.0)
+[![Android App](https://img.shields.io/badge/Android-Deployer%20App%20v1.3.0-7c3aed)](https://github.com/chooleys/nbt-car/releases/tag/app-v1.3.0)
 
 **NBT-CarLink** 是一套专为 **BMW / MINI / Supra NBT EVO（ID5 / ID6，QNX 6.5.0 ARMv7 `hu-omap`）** 打造的原生无线车机互联方案。  
 通过宝马原车自带 5GHz Wi-Fi（`wfd0` / `uap0`）与 TI IVA-HD 硬件 H.264 解码通道，实现**零硬件盒子、免车厂证书授权**的原生无线 **CarLife+** 全屏投屏、整车按键与 6WA 半液晶仪表深度联动，并附带支持多项目部署的安卓伴侣 App。
+
+> [!IMPORTANT]
+> **免费开源与防倒卖声明（GPL-3.0）**：本项目依据 **GNU General Public License v3.0 ([LICENSE](LICENSE))** 免费开源，官方唯一仓库为 `https://github.com/chooleys/nbt-car`。**严禁将本项目闭源商用或倒卖牟利**——若您是在闲鱼/淘宝等平台付费购买本软件，说明您已被骗，请立即申请退款！所有自 `v1.3.3` 起发布的官方车机包均附带 ECDSA P-256 数字签名（`.sig`），安卓部署助手会自动核验是否为官方原版。
 
 > [!WARNING]
 > **风险与免责声明**：本软件运行在车载信息娱乐主机（QNX）上，刷写或修改车机文件存在系统异常风险，操作前请务必做好备份并自行承担使用风险。本项目为开源技术研究项目，与 BMW AG、BlackBerry QNX、OPPO、百度等厂商无任何官方关联。
@@ -177,3 +181,22 @@ wsl -d QNX-Dev -u root -- bash -c "tr -d '\r' < /mnt/d/anti/car/headunit/scripts
   /opt/carlink/nbt-carlinkd --config /var/opt/carlink/carlink.ini --verbose
   ```
 - **备份与回滚**：每次刷入都会备份原文件至 `/opt/nbt-carlink-backups` 与 `/var/opt/nbt-carlink-backups`（自动仅保留最新 2 份），如需彻底移除可在手机 App 点击「卸载」。
+
+---
+
+## 官方车机包数字签名验证（防伪与防篡改）
+
+自 **`v1.3.3`** 起，每个官方发布的 `nbt-carlink-qnx-armv7.tar.gz` 均由维护者离线私钥使用 **ECDSA P-256 (`SHA256withECDSA`)** 签名，并在 Release 中附带 `nbt-carlink-qnx-armv7.tar.gz.sig`：
+
+- **官方验证公钥**：[signing/official-public.pem](signing/official-public.pem)
+- **公钥 DER SHA-256 指纹**：`a816ce090a1095c7da7bc3074ed29e6774fcfe542c76d772c9480dd09c7c048a`
+- **手机 App 自动验签**：使用官方「宝马 CarLife+ 部署助手 (`app-v1.3.0+`)」下载或刷入车机包时会自动核验签名并显示 **「官方原版已验签」**；如文件被第三方篡改或替换，刷入前会弹出强安全警告。
+- **命令行手动验签**：
+  ```sh
+  base64 -d nbt-carlink-qnx-armv7.tar.gz.sig > release.sig
+  openssl dgst -sha256 -verify signing/official-public.pem -signature release.sig nbt-carlink-qnx-armv7.tar.gz
+  ```
+
+## 开源协议（License）
+
+本项目采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源许可证。向本仓库提交的 Pull Request / 代码贡献默认遵循同一 GPL-3.0 协议。任何分发或二次修改版本均须完整保留原作者版权声明，并按 GPL-3.0 开放全部衍生源代码。

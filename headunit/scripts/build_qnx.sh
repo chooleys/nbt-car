@@ -100,11 +100,34 @@ ls -lh "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz"
 APK_ASSETS_DIR="${ROOT_DIR}/../mobile-installer/modules/enet-ssh/android/src/main/assets"
 mkdir -p "${APK_ASSETS_DIR}"
 cp "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz" "${APK_ASSETS_DIR}/nbt-carlink-qnx-armv7.tgz"
+
+# Sign official bundle with local-only ECDSA P-256 private key (key NEVER enters Git!)
+SIGN_KEY="${CARLINK_SIGNING_KEY:-/mnt/c/Users/ZL/.nbt-carlink-signing/release-signing-key.pem}"
+PUB_KEY="${ROOT_DIR}/../signing/official-public.pem"
+SIG_FILE="${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz.sig"
+SIGNED_FLAG="false"
+if [[ -s "${SIGN_KEY}" ]]; then
+  openssl dgst -sha256 -sign "${SIGN_KEY}" "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz" | base64 -w 0 > "${SIG_FILE}"
+  if [[ -s "${PUB_KEY}" ]]; then
+    base64 -d "${SIG_FILE}" > /tmp/nbt_verify.sig
+    openssl dgst -sha256 -verify "${PUB_KEY}" -signature /tmp/nbt_verify.sig "${ROOT_DIR}/nbt-carlink-qnx-armv7.tar.gz"
+    rm -f /tmp/nbt_verify.sig
+  fi
+  cp "${SIG_FILE}" "${APK_ASSETS_DIR}/nbt-carlink-qnx-armv7.tgz.sig"
+  SIGNED_FLAG="true"
+  echo "[SIGN] ECDSA P-256 signature verified & synced to ${APK_ASSETS_DIR}/nbt-carlink-qnx-armv7.tgz.sig"
+else
+  rm -f "${SIG_FILE}" "${APK_ASSETS_DIR}/nbt-carlink-qnx-armv7.tgz.sig"
+  echo "[WARN] Signing private key not found at ${SIGN_KEY}; bundle left unsigned."
+fi
+
 cat > "${APK_ASSETS_DIR}/bundle-meta.json" <<EOF
 {
-  "version": "1.3.2-id6-universal",
+  "version": "1.3.3-id6-universal",
   "target": "qnx650-armv7le-hu-omap",
   "compiled": true,
+  "signed": ${SIGNED_FLAG},
+  "license": "GPL-3.0-only",
   "mbedtls": "${ENABLE_MBEDTLS}",
   "mmr": "${ENABLE_MMR}"
 }

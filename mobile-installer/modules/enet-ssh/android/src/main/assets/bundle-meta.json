@@ -1,7 +1,9 @@
 {
-  "version": "1.3.2-id6-universal",
+  "version": "1.3.3-id6-universal",
   "target": "qnx650-armv7le-hu-omap",
   "compiled": true,
+  "signed": true,
+  "license": "GPL-3.0-only",
   "mbedtls": "ON",
   "mmr": "ON"
 }

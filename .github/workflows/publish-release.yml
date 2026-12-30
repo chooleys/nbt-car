@@ -15,15 +15,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare QNX head-unit bundle asset
+      - name: Prepare & verify QNX head-unit bundle asset
         run: |
           SRC="mobile-installer/modules/enet-ssh/android/src/main/assets/nbt-carlink-qnx-armv7.tgz"
+          SIG_SRC="mobile-installer/modules/enet-ssh/android/src/main/assets/nbt-carlink-qnx-armv7.tgz.sig"
           if [ ! -f "$SRC" ]; then
             echo "Compiled QNX bundle not found at $SRC"
             exit 1
           fi
           cp "$SRC" nbt-carlink-qnx-armv7.tar.gz
-          ls -lh nbt-carlink-qnx-armv7.tar.gz
+          sha256sum nbt-carlink-qnx-armv7.tar.gz > SHA256SUMS
+          if [ -f "$SIG_SRC" ]; then
+            cp "$SIG_SRC" nbt-carlink-qnx-armv7.tar.gz.sig
+            if [ -f "signing/official-public.pem" ]; then
+              base64 -d nbt-carlink-qnx-armv7.tar.gz.sig > /tmp/release.sig
+              openssl dgst -sha256 -verify signing/official-public.pem -signature /tmp/release.sig nbt-carlink-qnx-armv7.tar.gz
+              rm -f /tmp/release.sig
+            fi
+          fi
+          ls -lh nbt-carlink-qnx-armv7.tar.gz* SHA256SUMS
 
       - name: Create or update GitHub Release with QNX bundle
         env:
@@ -34,10 +44,14 @@ jobs:
             gh release delete "v0.9.1" --cleanup-tag --yes || true
           fi
           TAG="${GITHUB_REF_NAME}"
+          ASSETS="nbt-carlink-qnx-armv7.tar.gz SHA256SUMS"
+          if [ -f "nbt-carlink-qnx-armv7.tar.gz.sig" ]; then
+            ASSETS="$ASSETS nbt-carlink-qnx-armv7.tar.gz.sig"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" nbt-carlink-qnx-armv7.tar.gz --clobber
+            gh release upload "$TAG" $ASSETS --clobber
           else
-            gh release create "$TAG" nbt-carlink-qnx-armv7.tar.gz \
+            gh release create "$TAG" $ASSETS \
               --title "NBT-CarLink ${TAG}" \
               --generate-notes
           fi

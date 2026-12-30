@@ -234,6 +234,29 @@ class EnetSshModule : Module() {
       }
     }
 
+    AsyncFunction("downloadGitHubReleaseAssetWithSig") {
+      repoSlug: String,
+      tagName: String,
+      releaseName: String,
+      assetName: String,
+      browserDownloadUrl: String,
+      sigDownloadUrl: String ->
+      try {
+        val ctx = requireContext()
+        return@AsyncFunction GitHubPackageManager.downloadReleaseAsset(
+          ctx, tagName, releaseName, assetName, browserDownloadUrl, repoSlug, sigDownloadUrl
+        )
+      } catch (e: Exception) {
+        throw CodedException("ERR_GITHUB_DOWNLOAD", e.message ?: e.toString(), e)
+      }
+    }
+
+    AsyncFunction("verifyLocalPackageSignature") { localPath: String ->
+      val clean = localPath.removePrefix("file://").trim()
+      val file = File(clean)
+      return@AsyncFunction GitHubPackageManager.verifyFileSignatureStatus(file)
+    }
+
     AsyncFunction("getAppPrefsJson") { key: String ->
       val ctx = requireContext()
       val prefs = ctx.getSharedPreferences("nbt_deployer_prefs", Context.MODE_PRIVATE)
@@ -274,6 +297,7 @@ class EnetSshModule : Module() {
             "assetName" to "",
             "size" to 0L,
             "sha256" to "",
+            "sigStatus" to "unsigned",
             "metaJson" to metaJson
           )
         }
@@ -290,11 +314,29 @@ class EnetSshModule : Module() {
           }
         }
         val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
+        val sigText = try {
+          am.open("$assetName.sig").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+        } catch (_: Exception) {
+          ""
+        }
+        val sigStatus = if (sigText.isBlank()) {
+          "unsigned"
+        } else {
+          val ok = try {
+            am.open(assetName).use { input ->
+              GitHubPackageManager.verifyStreamSignature(input, sigText)
+            }
+          } catch (_: Exception) {
+            false
+          }
+          if (ok) "verified" else "invalid"
+        }
         return@AsyncFunction mapOf(
           "available" to true,
           "assetName" to assetName,
           "size" to total,
           "sha256" to shaHex,
+          "sigStatus" to sigStatus,
           "metaJson" to metaJson
         )
       } catch (e: Exception) {
