@@ -65,6 +65,8 @@ static const uint32_t kRxCarDataSubStop    = 0x10034U; // 65588: MSG_CMD_CAR_DAT
 static const uint32_t kRxNaviInfo          = 0x1003bU; // 65595: MSG_CMD_NAVI_INFO
 static const uint32_t kRxDataSubDone       = 0x10044U; // 65604: MSG_CMD_CARLIFE_DATA_SUBSCRIBE_DONE
 static const uint32_t kRxNaviAssistant     = 0x10047U; // 65607: MSG_CMD_NAVI_ASSITANTGUIDE_INFO
+static const uint32_t kRxMediaInfo         = 0x10035U; // 65589: CarlifeMediaInfo (optional)
+static const uint32_t kRxMediaProgress     = 0x10036U; // 65590: CarlifeMediaProgress (optional)
 static const uint32_t kRxProof             = 0x10049U;
 static const uint32_t kRxEligibility       = 0x1004bU;
 static const uint32_t kRxFeatureConfigReq  = 0x10051U; // 65617: MSG_CMD_MD_FEATURE_CONFIG_REQUEST
@@ -677,6 +679,7 @@ struct CarlifeHuServer::Impl {
     int                 media_probe_blocks;
     int                 media_cipher_votes;
     bool                media_first_logged;
+    int                 media_play_state; // last CarlifeMediaPlayState reported to the daemon
     bool                tts_first_logged;
     bool                data_subscribed;
     bool                nav_packet_seen;
@@ -728,6 +731,7 @@ struct CarlifeHuServer::Impl {
           media_probe_blocks(0),
           media_cipher_votes(0),
           media_first_logged(false),
+          media_play_state(CARLIFE_MEDIA_STOPPED),
           tts_first_logged(false),
           data_subscribed(false),
           nav_packet_seen(false),
@@ -1378,7 +1382,7 @@ struct CarlifeHuServer::Impl {
     }
 
     void handle_cmd_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
-        if (msg_id != 0x10035U && msg_id != 0x10036U) { // Suppress high-rate music progress & album art spam
+        if (msg_id != kRxMediaInfo && msg_id != kRxMediaProgress) { // Suppress high-rate music/cover spam
             std::printf("[CARLIFE-CMD] RX 0x%x (%uB) head=%s\n",
                         msg_id, static_cast<unsigned>(body.size()),
                         hex_preview(body.data(), body.size(), 16).c_str());
@@ -1389,10 +1393,29 @@ struct CarlifeHuServer::Impl {
         case 0x10018U:
         case 0x1001bU:
         case 0x10022U:
-        case 0x10035U:
-        case 0x10036U:
-            // Informational / media progress notifications; no reply needed
+            // Informational notifications; no reply needed
             break;
+
+        case kRxMediaInfo: {
+            // Optional media info (title/artist/album/duration). Cover bytes (field 5)
+            // are counted by the parser but never copied, printed or stored.
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            CarlifeMediaInfo info;
+            if (parse_carlife_media_info(plain.data(), plain.size(), &info) && cbs.on_media_info) {
+                cbs.on_media_info(info);
+            }
+            break;
+        }
+
+        case kRxMediaProgress: {
+            std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            CarlifeMediaProgress prog;
+            if (parse_carlife_media_progress(plain.data(), plain.size(), &prog) &&
+                prog.has_position && cbs.on_media_progress) {
+                cbs.on_media_progress(prog.position_ms);
+            }
+            break;
+        }
 
         case kRxCarDataSub:
             handle_car_data_subscribe_req(body);
@@ -1878,6 +1901,14 @@ struct CarlifeHuServer::Impl {
         return body;
     }
 
+    void emit_media_play_state(int state) {
+        if (media_play_state == state) return;
+        media_play_state = state;
+        if (cbs.on_media_play_state) {
+            cbs.on_media_play_state(static_cast<CarlifeMediaPlayState>(state));
+        }
+    }
+
     void handle_media_frame(uint32_t msg_id, const std::vector<uint8_t>& body) {
         if (msg_id == kMsgMediaInit) {
             std::vector<uint8_t> plain = decrypt_short_config_frame(body);
@@ -1892,10 +1923,15 @@ struct CarlifeHuServer::Impl {
             return;
         }
         if (msg_id == kMsgMediaStop || msg_id == kMsgMediaPause) {
+            emit_media_play_state(msg_id == kMsgMediaPause ? CARLIFE_MEDIA_PAUSED : CARLIFE_MEDIA_STOPPED);
             if (cbs.on_media_audio_stop) cbs.on_media_audio_stop(msg_id == kMsgMediaPause);
             return;
         }
-        if (msg_id == kMsgMediaResume || body.empty()) {
+        if (msg_id == kMsgMediaResume) {
+            emit_media_play_state(CARLIFE_MEDIA_PLAYING);
+            return;
+        }
+        if (body.empty()) {
             return;
         }
         if (msg_id != kMsgMediaPcm && body.size() <= 64U) {
@@ -1974,6 +2010,7 @@ struct CarlifeHuServer::Impl {
             std::printf("[CARLIFE-AUDIO] First MEDIA PCM chunk (%uB) -> BMW A2I speakers\n",
                         static_cast<unsigned>(pcm_len));
         }
+        emit_media_play_state(CARLIFE_MEDIA_PLAYING);
         if (cbs.on_media_audio_pcm && pcm_len >= 2U) {
             cbs.on_media_audio_pcm(pcm_ptr, pcm_len);
         }
@@ -2106,6 +2143,7 @@ struct CarlifeHuServer::Impl {
         media_probe_blocks = 0;
         media_cipher_votes = 0;
         media_first_logged = false;
+        media_play_state   = CARLIFE_MEDIA_STOPPED;
         tts_first_logged   = false;
         data_subscribed    = false;
         nav_packet_seen    = false;
@@ -2279,6 +2317,7 @@ struct CarlifeHuServer::Impl {
         }
 
         handshake_done = false;
+        emit_media_play_state(CARLIFE_MEDIA_STOPPED);
         std::printf("[CARLIFE] === Session ended (videoChunks=%llu) ===\n",
                     static_cast<unsigned long long>(video_chunks));
         if (cbs.on_state_changed) {

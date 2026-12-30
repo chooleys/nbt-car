@@ -87,3 +87,16 @@ if(CARLINK_TARGET_QNX)
     target_link_options(NbtCarlink PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,-z,nodelete)
     target_link_libraries(NbtCarlink PRIVATE socket)
 endif()
+
+# Optional host-side unit tests (no QNX SDK needed), e.g.:
+#   cmake -S headunit -B build-host -DCARLINK_BUILD_TESTS=ON
+#   cmake --build build-host && ctest --test-dir build-host --output-on-failure
+if(NOT CARLINK_TARGET_QNX)
+    option(CARLINK_BUILD_TESTS "Build host-side unit tests" OFF)
+    if(CARLINK_BUILD_TESTS)
+        enable_testing()
+        add_executable(test_media_info tools/test_media_info.cpp)
+        target_include_directories(test_media_info PRIVATE include)
+        add_test(NAME test_media_info COMMAND test_media_info)
+    endif()
+endif()
