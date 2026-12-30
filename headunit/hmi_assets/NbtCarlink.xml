@@ -32,6 +32,7 @@
       <raAction id="411"/>
       <raAction id="412"/>
       <raAction id="413"/>
+      <hmiAction id="26" target="15"/>
     </actions>
     <models>
       <textIdModel id="3" textId="1"><synonyms/></textIdModel>
@@ -47,6 +48,11 @@
       <raDataModel id="38" modelType="Richtext"/>
       <raDataModel id="39" modelType="Richtext"/>
       <raDataModel id="42" modelType="Richtext"/>
+      <textIdModel id="43" textId="40"><synonyms/></textIdModel>
+      <raDataModel id="44" modelType="Richtext"/>
+      <raDataModel id="45" modelType="Richtext"/>
+      <raDataModel id="46" modelType="Richtext"/>
+      <raDataModel id="47" modelType="Richtext"/>
 
       <raIntModel id="40" modelType="NativeStateID" value="1"/>
       <raIntModel id="41" modelType="NativeStateID" value="20"/>
@@ -91,6 +97,7 @@
           <separator id="66"/>
           <button action="80" id="81" model="82" text="Settings"/>
           <button action="25" id="65" model="36" text="About"/>
+          <button action="26" id="67" model="43" text="Now Playing"/>
         </components>
       </hmiState>
 
@@ -160,6 +167,20 @@
           <button action="411" id="401" model="400" text="Install PF Rules"/>
           <button action="412" id="402" model="404" text="Check PF Rules"/>
           <button action="413" id="403" model="405" text="Uninstall PF Rules"/>
+        </components>
+      </hmiState>
+
+      <!-- State 15: Now Playing (reads /dev/shmem/nbt-carlink-media, written by the PR1 daemon path).
+           Accessible from the CarLife+ menu; press MENU in CarLife+ to leave fullscreen while audio keeps playing. -->
+      <hmiState id="15" parentId="10" text="Now Playing" textModel="43">
+        <properties>
+          <property id="24" value="3"/>
+        </properties>
+        <components>
+          <label id="151" model="44"/>
+          <label id="152" model="45"/>
+          <label id="153" model="46"/>
+          <label id="154" model="47"/>
         </components>
       </hmiState>
     </hmiStates>

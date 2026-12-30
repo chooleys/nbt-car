@@ -42,6 +42,7 @@ ZH_CN = """100000=中文 (简体)
 34=原车车速+GPS反哺导航
 35=自动切换日/夜模式
 36=Wi-Fi SSH 开关 (172.16.222.1:22)
+40=正在播放
 """
 
 EN_US = """100000=English (US)
@@ -67,6 +68,7 @@ EN_US = """100000=English (US)
 34=Car Speed + GPS Nav Feed
 35=Auto Day/Night Mode
 36=Wi-Fi SSH (172.16.222.1:22)
+40=Now Playing
 """
 
 LOCALES = {
