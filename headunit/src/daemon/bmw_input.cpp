@@ -1401,9 +1401,10 @@ struct BmwInputManager::Impl {
                 }
                 pthread_mutex_unlock(&hud_mu);
 
-                if ((now - last_speed_emit_ms) >= 450ULL) {
+                const uint64_t speed_interval = (kmh != last_speed_emitted_kmh || kmh > 0) ? 450ULL : 950ULL;
+                if ((now - last_speed_emit_ms) >= speed_interval) {
                     last_speed_emit_ms = now;
-                    if (car_sensor_feed_enabled && cbs.on_car_speed && (kmh != last_speed_emitted_kmh || kmh > 0)) {
+                    if (car_sensor_feed_enabled && cbs.on_car_speed) {
                         last_speed_emitted_kmh = kmh;
                         cbs.on_car_speed(kmh, static_cast<uint64_t>(std::time(nullptr)) * 1000ULL);
                     }
@@ -2666,6 +2667,10 @@ struct BmwInputManager::Impl {
             hud_nav_road.clear();
         }
         pthread_mutex_unlock(&hud_mu);
+        if (streaming) {
+            last_speed_emitted_kmh = -1;
+            last_speed_emit_ms     = 0;
+        }
         refresh_cluster_display();
     }
 

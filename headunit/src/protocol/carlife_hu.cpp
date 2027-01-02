@@ -151,6 +151,11 @@ void pb_u32(std::vector<uint8_t>& out, uint32_t field, uint64_t val) {
     pb_varint(out, val);
 }
 
+void pb_i32(std::vector<uint8_t>& out, uint32_t field, int32_t val) {
+    pb_varint(out, (static_cast<uint64_t>(field) << 3) | 0ULL);
+    pb_varint(out, static_cast<uint64_t>(static_cast<int64_t>(val)));
+}
+
 void pb_bytes(std::vector<uint8_t>& out, uint32_t field, const void* data, size_t len) {
     pb_varint(out, (static_cast<uint64_t>(field) << 3) | 2ULL);
     pb_varint(out, static_cast<uint64_t>(len));
@@ -1158,67 +1163,37 @@ struct CarlifeHuServer::Impl {
 
     void handle_car_data_subscribe_req(const std::vector<uint8_t>& body) {
         std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
-        // Phone sends 0x10031 CarlifeVehicleInfoList: {1: cnt, 2: repeated {1: moduleID, 2: flag, 3: freq, 4: supportFlag}}
-        // Reply 0x18032 echoing requested moduleIDs with supportFlag=1 for GPS(0)/Velocity(1)/Gear(5) when enabled!
-        struct ReqMod { uint32_t mid; uint32_t flag; uint32_t freq; };
-        std::vector<ReqMod> mods;
-        size_t pos = 0;
-        while (pos < plain.size()) {
-            uint64_t tag = 0;
-            if (!pb_read_varint(plain.data(), plain.size(), pos, tag)) break;
-            uint32_t fn = static_cast<uint32_t>(tag >> 3);
-            uint32_t wt = static_cast<uint32_t>(tag & 7ULL);
-            if (wt == 0) {
-                uint64_t v = 0;
-                if (!pb_read_varint(plain.data(), plain.size(), pos, v)) break;
-            } else if (wt == 2) {
-                uint64_t slen = 0;
-                if (!pb_read_varint(plain.data(), plain.size(), pos, slen) || pos + slen > plain.size()) break;
-                if (fn == 2) {
-                    size_t j = pos, end = pos + static_cast<size_t>(slen);
-                    ReqMod rm = {0, 0, 1};
-                    bool got = false;
-                    while (j < end) {
-                        uint64_t t2 = 0, v2 = 0;
-                        if (!pb_read_varint(plain.data(), end, j, t2)) break;
-                        if ((t2 & 7ULL) != 0) break;
-                        if (!pb_read_varint(plain.data(), end, j, v2)) break;
-                        uint32_t f2 = static_cast<uint32_t>(t2 >> 3);
-                        if (f2 == 1) { rm.mid = static_cast<uint32_t>(v2); got = true; }
-                        else if (f2 == 2) rm.flag = static_cast<uint32_t>(v2);
-                        else if (f2 == 3) rm.freq = static_cast<uint32_t>(v2);
-                    }
-                    if (got) mods.push_back(rm);
-                }
-                pos += static_cast<size_t>(slen);
-            } else {
-                break;
-            }
-        }
-        // If phone sent empty query, advertise GPS(0), Velocity(1), Gear(5)
-        if (mods.empty()) {
-            mods.push_back({0, 1, 1});
-            mods.push_back({1, 1, 2});
-            mods.push_back({5, 1, 1});
-        }
+        std::string req_raw = pb_debug_dump(plain.data(), plain.size());
+        // Official Baidu CarLife CarlifeVehicleInfoProto.proto:
+        //   message CarlifeVehicleInfo { required int32 moduleID = 1; optional int32 flag = 2; optional int32 frequency = 3; }
+        //   message CarlifeVehicleInfoList { required int32 cnt = 1; repeated CarlifeVehicleInfo vehicleInfo = 2; }
+        // Official CarDataManager.java:
+        //   MODULE_GPS_DATA = 0 (flag = GPS_FORMAT_WGS84 = 1, frequency = 0 report-on-change)
+        //   MODULE_CAR_VELOCITY = 1 (flag = 0, frequency = 1)
         const bool allow = sensor_feed_enabled;
         std::vector<uint8_t> resp;
-        pb_u32(resp, 1, static_cast<uint32_t>(mods.size()));
-        std::string desc;
-        for (size_t i = 0; i < mods.size(); ++i) {
-            bool sup = allow && (mods[i].mid == 0U || mods[i].mid == 1U || mods[i].mid == 5U);
-            std::vector<uint8_t> item;
-            pb_u32(item, 1, mods[i].mid);
-            pb_u32(item, 2, mods[i].flag);
-            pb_u32(item, 3, mods[i].freq > 0 ? mods[i].freq : 1U);
-            pb_u32(item, 4, sup ? 1U : 0U);
-            pb_bytes(resp, 2, item.data(), item.size());
-            char b[24];
-            std::snprintf(b, sizeof(b), "%sm%u=%d", desc.empty() ? "" : " ", mods[i].mid, sup ? 1 : 0);
-            desc += b;
+        std::string desc = std::string("req=") + req_raw + " -> ";
+        if (allow) {
+            std::vector<uint8_t> gps_item;
+            pb_u32(gps_item, 1, 0U); // MODULE_GPS_DATA = 0
+            pb_u32(gps_item, 2, 1U); // GPS_FORMAT_WGS84 = 1 (official Baidu GPSListenersMaker.java!)
+            pb_u32(gps_item, 3, 0U); // frequency = 0 (report on change)
+
+            std::vector<uint8_t> spd_item;
+            pb_u32(spd_item, 1, 1U); // MODULE_CAR_VELOCITY = 1
+            pb_u32(spd_item, 2, 0U); // flag = 0
+            pb_u32(spd_item, 3, 1U); // frequency = 1
+
+            pb_u32(resp, 1, 2U); // cnt = 2
+            pb_bytes(resp, 2, gps_item.data(), gps_item.size());
+            pb_bytes(resp, 2, spd_item.data(), spd_item.size());
+            desc += "m0(GPS,WGS84=1,f0) m1(VEL,f1)";
+        } else {
+            pb_u32(resp, 1, 0U); // cnt = 0 (disabled by user in ID6 Settings)
+            desc += "disabled";
         }
-        std::printf("[CARLIFE-SENSOR] 0x10031 phone sensor query -> 0x18032 DONE [%s]\n", desc.c_str());
-        diag_rx_10031 = desc.empty() ? "(empty)" : desc;
+        std::printf("[CARLIFE-SENSOR] 0x10031 phone sensor query -> 0x18032 RSP [%s]\n", desc.c_str());
+        diag_rx_10031 = desc;
         write_sensor_shmem_snapshot(true);
         send_cmd_reply(kMsgCarDataSubDone, resp, "CAR_DATA_SUBSCRIBE_DONE");
     }
@@ -1441,10 +1416,16 @@ struct CarlifeHuServer::Impl {
 
         case kRxCarDataSubStart: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
-            diag_rx_10033 = pb_debug_dump(plain.data(), plain.size());
+            std::string entry = pb_debug_dump(plain.data(), plain.size());
+            if (diag_rx_10033.empty()) {
+                diag_rx_10033 = entry;
+            } else if (diag_rx_10033.size() + entry.size() + 3U < 180U) {
+                diag_rx_10033 += " | ";
+                diag_rx_10033 += entry;
+            }
             write_sensor_shmem_snapshot(true);
             std::printf("[CARLIFE-SENSOR] 0x10033 CAR_DATA_SUBSCRIBE_START pb=%s\n",
-                        diag_rx_10033.c_str());
+                        entry.c_str());
             break;
         }
 
@@ -1664,7 +1645,8 @@ struct CarlifeHuServer::Impl {
             pb_u32(st, 7, 0);
             send_cmd_reply(kMsgChannelInfo, st, "CHANNEL_INFO");
 
-            // 4) 0x18052 FeatureConfig: CONTENT_ENCRYPTION=1 + DISABLE_RESOLUTION_OPTION=1 + VEHICLE_GPS=1
+            // 4) 0x18052 FeatureConfig: CONTENT_ENCRYPTION=1 + DISABLE_RESOLUTION_OPTION=1 + VEHICLE_GPS=1 + GPS_FORMAT=1 (WGS-84)
+            diag_rx_10033.clear();
             std::vector<uint8_t> e1, e2, e3, e4, feat;
             pb_str(e1, 1, "CONTENT_ENCRYPTION");
             pb_u32(e1, 2, 1);
@@ -1673,7 +1655,7 @@ struct CarlifeHuServer::Impl {
             pb_str(e3, 1, "VEHICLE_GPS");
             pb_u32(e3, 2, sensor_feed_enabled ? 1U : 0U);
             pb_str(e4, 1, "GPS_FORMAT");
-            pb_u32(e4, 2, 0); // 0 = WGS-84 (native BMW shark-fin GPS datum)
+            pb_u32(e4, 2, 1); // Official Baidu GPSListenersMaker.java: 1 = GPS_FORMAT_WGS84, 2 = GPS_FORMAT_GCJ02!
             pb_u32(feat, 1, 4);
             pb_bytes(feat, 2, e1.data(), e1.size());
             pb_bytes(feat, 2, e2.data(), e2.size());
@@ -1808,6 +1790,7 @@ struct CarlifeHuServer::Impl {
             // Prepare mm-renderer mdevpush + LayerManager surface 1283 BEFORE sending 0x18009 VIDEO_ACK
             // so the very first IDR frame from OPPO Car+ lands directly onto the active hardware surface!
             handshake_done = true;
+            write_sensor_shmem_snapshot(true);
             if (cbs.on_state_changed) {
                 cbs.on_state_changed(STATE_STREAMING, "OPPO_CARLIFE_STREAMING");
             }
@@ -2723,34 +2706,74 @@ bool CarlifeHuServer::send_car_speed(int32_t speed_kmh, uint64_t timestamp_ms) {
 bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
     if (!impl_->session_active || !impl_->handshake_done || !impl_->sensor_feed_enabled) return false;
     if (impl_->sock_fds[CL_CH_CMD] < 0) return false;
-    std::vector<uint8_t> body;
-    pb_u32(body, 1, 1U); // antennaState = OK
-    pb_u32(body, 2, 3U); // signalQuality = good
-    pb_u32(body, 3, static_cast<uint64_t>(static_cast<uint32_t>(gps.lat_e6)));
-    pb_u32(body, 4, static_cast<uint64_t>(static_cast<uint32_t>(gps.lon_e6)));
-    pb_u32(body, 5, static_cast<uint64_t>(static_cast<uint32_t>(gps.height_m)));
-    pb_u32(body, 6, gps.speed_kmh);
-    pb_u32(body, 7, gps.heading_deg % 360U);
-    if (gps.year >= 2000U) {
-        pb_u32(body, 8,  gps.year);
-        pb_u32(body, 9,  gps.month);
-        pb_u32(body, 10, gps.day);
-        pb_u32(body, 11, gps.hrs);
-        pb_u32(body, 12, gps.min);
-        pb_u32(body, 13, gps.sec);
+
+    // Official Baidu CarlifeCarGpsProto.proto (proto2): ALL 24 fields (1..24) are REQUIRED!
+    // Omitting ANY required field causes Android protobuf-lite parseFrom() to throw
+    // InvalidProtocolBufferException and silently drop the entire GPS packet!
+    // Units verified from official Baidu GPSListenersMaker.java:
+    //   latitude/longitude: deg * 1,000,000 (int32)
+    //   height:             meters * 10 (0.1m, int32)
+    //   speed:              m/s * 100 (cm/s, uint32 -> kmh * 1000 / 36)
+    //   heading:            deg * 10 (0.1 deg, 0..3599, uint32)
+    //   pdop:               horizontal accuracy_m * 10 (0.1m, e.g. 50 = 5.0m)
+    uint32_t yr = gps.year, mo = gps.month, dy = gps.day;
+    uint32_t hr = gps.hrs, mn = gps.min, sc = gps.sec;
+    if (yr < 2000U) {
+        std::time_t now_t = std::time(nullptr);
+        struct tm utc;
+        if (gmtime_r(&now_t, &utc) != nullptr) {
+            yr = static_cast<uint32_t>(utc.tm_year + 1900);
+            mo = static_cast<uint32_t>(utc.tm_mon + 1);
+            dy = static_cast<uint32_t>(utc.tm_mday);
+            hr = static_cast<uint32_t>(utc.tm_hour);
+            mn = static_cast<uint32_t>(utc.tm_min);
+            sc = static_cast<uint32_t>(utc.tm_sec);
+        }
     }
-    pb_u32(body, 14, gps.fix > 0U ? gps.fix : 1U);
-    if (gps.hdop_x10 > 0U) pb_u32(body, 15, gps.hdop_x10);
-    if (gps.vdop_x10 > 0U) pb_u32(body, 17, gps.vdop_x10);
-    if (gps.sats_used > 0U) pb_u32(body, 18, gps.sats_used);
-    pb_u32(body, 25, gps.timestamp_ms);
+    const uint32_t speed_cm_s = (gps.speed_kmh * 1000U + 18U) / 36U;
+    const uint32_t heading_x10 = (gps.heading_deg % 360U) * 10U;
+    const int32_t  height_dm = gps.height_m * 10;
+    const uint32_t sats = (gps.sats_used > 0U) ? gps.sats_used : 8U;
+    const uint32_t hdop = (gps.hdop_x10 > 0U) ? gps.hdop_x10 : 10U;
+    const uint32_t vdop = (gps.vdop_x10 > 0U) ? gps.vdop_x10 : 10U;
+    const uint64_t ts_ms = (gps.timestamp_ms > 0ULL)
+        ? gps.timestamp_ms
+        : (static_cast<uint64_t>(std::time(nullptr)) * 1000ULL);
+
+    std::vector<uint8_t> body;
+    pb_u32(body, 1,  1U);                       // required uint32 antennaState (1=OK)
+    pb_u32(body, 2,  3U);                       // required uint32 signalQuality (good)
+    pb_i32(body, 3,  gps.lat_e6);               // required int32  latitude  (deg * 1e6)
+    pb_i32(body, 4,  gps.lon_e6);               // required int32  longitude (deg * 1e6)
+    pb_i32(body, 5,  height_dm);                // required int32  height    (0.1 m)
+    pb_u32(body, 6,  speed_cm_s);               // required uint32 speed     (0.01 m/s)
+    pb_u32(body, 7,  heading_x10);              // required uint32 heading   (0.1 deg)
+    pb_u32(body, 8,  yr);                       // required uint32 year
+    pb_u32(body, 9,  mo);                       // required uint32 month
+    pb_u32(body, 10, dy);                       // required uint32 day
+    pb_u32(body, 11, hr);                       // required uint32 hrs
+    pb_u32(body, 12, mn);                       // required uint32 min
+    pb_u32(body, 13, sc);                       // required uint32 sec
+    pb_u32(body, 14, gps.fix > 0U ? gps.fix : 1U); // required uint32 fix
+    pb_u32(body, 15, hdop);                     // required uint32 hdop (0.1)
+    pb_u32(body, 16, 50U);                      // required uint32 pdop (accuracy 5.0m in 0.1m)
+    pb_u32(body, 17, vdop);                     // required uint32 vdop (0.1)
+    pb_u32(body, 18, sats);                     // required uint32 satsUsed
+    pb_u32(body, 19, sats);                     // required uint32 satsVisible
+    pb_u32(body, 20, 0U);                       // required uint32 horPosError
+    pb_u32(body, 21, 0U);                       // required uint32 vertPosError
+    pb_i32(body, 22, 0);                        // required int32  northSpeed
+    pb_i32(body, 23, 0);                        // required int32  eastSpeed
+    pb_i32(body, 24, 0);                        // required int32  vertSpeed
+    pb_u32(body, 25, ts_ms);                    // optional uint64 timeStamp (ms)
+
     bool enc = false;
     // Official Baidu CarLife: 0x00018010 (MSG_CMD_CAR_GPS) belongs on CL_CH_CMD (channel 0x1)!
     bool ok = impl_->send_cmd_encrypted_quiet(kMsgCarGps, body, &enc);
     if (impl_->gps_tx_logged < 5U || (impl_->gps_tx_logged % 60U) == 0U) {
         std::printf("[CARLIFE-SENSOR] TX CMD 0x18010 GPS=(%.6f,%.6f) alt=%dm spd=%ukm/h hdg=%u sats=%u (%s) -> %s\n",
                     gps.lat_e6 / 1000000.0, gps.lon_e6 / 1000000.0, gps.height_m,
-                    gps.speed_kmh, gps.heading_deg, gps.sats_used,
+                    gps.speed_kmh, gps.heading_deg, sats,
                     enc ? "AES" : "plain", ok ? "OK" : "FAIL");
     }
     ++impl_->gps_tx_logged;
@@ -2758,7 +2781,7 @@ bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
         char gb[128];
         std::snprintf(gb, sizeof(gb), "%.6f,%.6f alt=%dm spd=%ukm/h hdg=%u fix=%u sats=%u",
                       gps.lat_e6 / 1000000.0, gps.lon_e6 / 1000000.0, gps.height_m,
-                      gps.speed_kmh, gps.heading_deg, gps.fix, gps.sats_used);
+                      gps.speed_kmh, gps.heading_deg, gps.fix > 0U ? gps.fix : 1U, sats);
         impl_->diag_last_gps = gb;
         impl_->write_sensor_shmem_snapshot(impl_->gps_tx_logged <= 2U);
     }

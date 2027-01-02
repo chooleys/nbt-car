@@ -180,6 +180,12 @@ int  g_last_fuel_p = -1;
 int  g_last_fuel_r = -1;
 int  g_last_batt   = -1;
 int  g_last_temp   = -9999;
+int32_t g_last_lat_e6  = 0;
+int32_t g_last_lon_e6  = 0;
+int32_t g_last_alt_m   = -99999;
+int32_t g_last_hdg_deg = -1;
+int32_t g_last_cds_spd = -1;
+time_t  g_last_gps_tx  = 0;
 bool g_about_seeded = false;
 char g_last_pf_msg[96] = "";
 
@@ -606,17 +612,17 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "v1.3.4 | %s | %s | Key:%s",
+        std::snprintf(status, sizeof(status), "v1.3.5 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "v1.3.4 | %s | SSH:%s | Key: %s",
+        std::snprintf(status, sizeof(status), "v1.3.5 | %s | SSH:%s | Key: %s",
                       running ? "RUN" : "IDLE",
                       g_wifi_ssh ? "ON" : "OFF",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "v1.3.4 | %s | SSH:%s | Wi-Fi: %s",
+        std::snprintf(status, sizeof(status), "v1.3.5 | %s | SSH:%s | Wi-Fi: %s",
                       running ? "RUN" : "IDLE",
                       g_wifi_ssh ? "ON" : "OFF",
                       has_ap ? ssid : "uap0/wfd0");
@@ -625,7 +631,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.3.4-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.3.5-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -649,7 +655,7 @@ void read_daemon_version(char* out_ver, size_t cap) {
 void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
     if (quick_seed) {
-        std::snprintf(ver, sizeof(ver), "%s", "1.3.4-id6-universal");
+        std::snprintf(ver, sizeof(ver), "%s", "1.3.5-id6-universal");
     } else {
         read_daemon_version(ver, sizeof(ver));
     }
@@ -661,7 +667,7 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
 
     char line1[128], line2[128], line3[128], line4[128];
     std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
-    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.4 | Status: %s",
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.5 | Status: %s",
                   streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
     std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
                   has_wfd ? wfd_pass : "(see app)");
@@ -1084,6 +1090,116 @@ bool on_cds_temp_exterior(void* /*app*/, const BmwBasicString16* value) {
     return true;
 }
 
+bool cds_json_deg_e6(const char* json, const char* key, int32_t* out_e6) {
+    if (!json || !key || !out_e6) return false;
+    const char* p = std::strstr(json, key);
+    if (!p) return false;
+    p = std::strchr(p, ':');
+    if (!p) return false;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '"') ++p;
+    bool neg = false;
+    if (*p == '-') { neg = true; ++p; }
+    else if (*p == '+') { ++p; }
+    if (*p < '0' || *p > '9') return false;
+    int64_t whole = 0;
+    while (*p >= '0' && *p <= '9') {
+        whole = whole * 10 + (*p - '0');
+        if (whole > 180) return false;
+        ++p;
+    }
+    int64_t frac = 0;
+    int digits = 0;
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            if (digits < 6) {
+                frac = frac * 10 + (*p - '0');
+                ++digits;
+            }
+            ++p;
+        }
+    }
+    while (digits < 6) {
+        frac *= 10;
+        ++digits;
+    }
+    int64_t v = whole * 1000000LL + frac;
+    *out_e6 = static_cast<int32_t>(neg ? -v : v);
+    return true;
+}
+
+void write_gps_shmem_cache() {
+    if (g_last_lat_e6 == 0 && g_last_lon_e6 == 0) return;
+    FILE* fp = std::fopen(carlink::kShmemGps, "w");
+    if (fp) {
+        std::fprintf(fp, "%d %d %d %d\n",
+                     static_cast<int>(g_last_lat_e6),
+                     static_cast<int>(g_last_lon_e6),
+                     static_cast<int>(g_last_alt_m),
+                     static_cast<int>(g_last_hdg_deg));
+        std::fclose(fp);
+    }
+}
+
+bool on_cds_gps_pos(void* /*app*/, const BmwBasicString16* value) {
+    char text[224];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    // BMW CDS navigation.GPSPosition JSON: {"GPSPosition":{"latitude":34.123456,"longitude":108.987654}}
+    int32_t lat_e6 = 0, lon_e6 = 0;
+    if (!cds_json_deg_e6(text, "latitude", &lat_e6) ||
+        !cds_json_deg_e6(text, "longitude", &lon_e6)) {
+        return true;
+    }
+    if (lat_e6 == 0 && lon_e6 == 0) return true;
+    if (lat_e6 < -90000000 || lat_e6 > 90000000 || lon_e6 < -180000000 || lon_e6 > 180000000) return true;
+
+    time_t now = std::time(nullptr);
+    bool moved = (lat_e6 != g_last_lat_e6 || lon_e6 != g_last_lon_e6);
+    if (moved || now != g_last_gps_tx) {
+        g_last_lat_e6 = lat_e6;
+        g_last_lon_e6 = lon_e6;
+        g_last_gps_tx = now;
+        write_gps_shmem_cache();
+        send_ipc_event(carlink::IPC_CAR_GPS_POS, lat_e6, lon_e6);
+    }
+    return true;
+}
+
+bool on_cds_gps_ext(void* /*app*/, const BmwBasicString16* value) {
+    char text[224];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    // BMW CDS navigation.GPSExtendedInfo JSON: {"GPSExtendedInfo":{"altitude":520,"heading":144,"quality":...,"speed":...}}
+    int alt = cds_json_int(text, "altitude", -99999);
+    if (alt >= 32767 || alt < -500) alt = -99999;
+    int hdg_raw = cds_json_int(text, "heading", -1);
+    int hdg_cw = -1;
+    if (hdg_raw >= 0 && hdg_raw <= 360) {
+        // BMW ID5/ID6 CDS heading is counter-clockwise (0=North, 90=West) -> convert to clockwise (0..359)
+        hdg_cw = (360 - (hdg_raw % 360)) % 360;
+    }
+    if (alt != g_last_alt_m || hdg_cw != g_last_hdg_deg) {
+        if (alt != -99999) g_last_alt_m = alt;
+        if (hdg_cw >= 0) g_last_hdg_deg = hdg_cw;
+        write_gps_shmem_cache();
+        send_ipc_event(carlink::IPC_CAR_GPS_EXT, g_last_alt_m, g_last_hdg_deg);
+    }
+    return true;
+}
+
+bool on_cds_speed_actual(void* /*app*/, const BmwBasicString16* value) {
+    char text[160];
+    cds_utf16_to_ascii(value, text, sizeof(text));
+    // BMW CDS driving.speedActual JSON: {"speedActual": 42} (km/h)
+    int spd = cds_json_int(text, "speedActual", -1);
+    if (spd < 0 || spd > 350) return true;
+    if (spd != g_last_cds_spd) {
+        g_last_cds_spd = spd;
+        send_ipc_event(carlink::IPC_CAR_SPEED, spd, 0);
+    }
+    return true;
+}
+
 void bind_cds_properties_once(void* self) {
     if (g_cds_bound || !self || !g_api.bstr_ctor || !g_api.bstr_dtor) return;
     g_cds_bound = true;
@@ -1123,6 +1239,30 @@ void bind_cds_properties_once(void* self) {
         g_api.cds_add_handler(self, &prop, 0U, &dlg);
         g_api.bstr_dtor(&prop);
         hmi_log("CDS subscribed: sensors.temperatureExterior");
+    }
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "navigation.GPSPosition");
+        BmwCdsDelegate dlg = {self, &on_cds_gps_pos};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: navigation.GPSPosition");
+    }
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "navigation.GPSExtendedInfo");
+        BmwCdsDelegate dlg = {self, &on_cds_gps_ext};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: navigation.GPSExtendedInfo");
+    }
+    {
+        BmwBasicString prop = {nullptr};
+        g_api.bstr_ctor(&prop, "driving.speedActual");
+        BmwCdsDelegate dlg = {self, &on_cds_speed_actual};
+        g_api.cds_add_handler(self, &prop, 0U, &dlg);
+        g_api.bstr_dtor(&prop);
+        hmi_log("CDS subscribed: driving.speedActual");
     }
 }
 

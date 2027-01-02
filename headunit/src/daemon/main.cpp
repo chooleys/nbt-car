@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--verbose") == 0) {
             verbose_log = true;
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("nbt-carlinkd 1.3.4-id6-universal (QNX 6.5.0 armv7 | GPL-3.0 Free/Open-Source | github.com/chooleys/nbt-car | NOT FOR SALE)\n");
+            std::printf("nbt-carlinkd 1.3.5-id6-universal (QNX 6.5.0 armv7 | GPL-3.0 Free/Open-Source | github.com/chooleys/nbt-car | NOT FOR SALE)\n");
             return 0;
         } else if (std::strcmp(argv[i], "--probe-audio") == 0) {
             std::string report;
@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
         cfg.dpi = hu_prof.dpi;
     }
 
-    std::printf("[DAEMON] Starting nbt-carlinkd v1.3.4-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d wifiSsh=%d)\n",
+    std::printf("[DAEMON] Starting nbt-carlinkd v1.3.5-id6-universal (config=%s loaded=%d, display=%ux%u@%ufps dpi=%u touch=%d, 6wa=%d rvc=%d gps=%d autoFS=%d dayNight=%d wifiSsh=%d)\n",
                 cfg_path, loaded ? 1 : 0, cfg.width, cfg.height, cfg.fps, cfg.dpi, hu_prof.has_touchscreen ? 1 : 0,
                 cfg.hud_6wa_enable, cfg.rvc_auto_yield, cfg.car_gps_speed_feed,
                 cfg.auto_start_fullscreen, cfg.auto_day_night, cfg.wifi_ssh_enable);
@@ -398,11 +398,53 @@ int main(int argc, char** argv) {
             set_projection_visible(true);
         }
     };
-    input_cbs.on_car_speed = [&carlife_hu](int32_t speed_kmh, uint64_t ts_ms) {
-        carlife_hu.send_car_speed(speed_kmh, ts_ms);
+    struct FusedCarTelemetry {
+        int32_t  lat_e6;
+        int32_t  lon_e6;
+        int32_t  alt_m;
+        int32_t  heading_deg;
+        int32_t  speed_kmh;
+        bool     has_cds_gps;
+        bool     has_cds_speed;
+        uint64_t last_most_gps_ms;
+        uint64_t last_most_speed_ms;
+        uint64_t last_gps_push_ms;
+        uint64_t last_speed_push_ms;
+    } car_tel = {0, 0, 0, 0, 0, false, false, 0, 0, 0, 0};
+
+    auto push_cds_gps_now = [&car_tel, &carlife_hu, &cfg, &now_mono_ms]() {
+        if (!car_tel.has_cds_gps || cfg.car_gps_speed_feed == 0 || !carlife_hu.is_streaming()) return;
+        const uint64_t now = now_mono_ms();
+        if (car_tel.last_most_gps_ms > 0 && (now - car_tel.last_most_gps_ms) <= 2000ULL) return;
+        carlink::protocol::CarlifeCarGpsData gps;
+        std::memset(&gps, 0, sizeof(gps));
+        gps.lat_e6       = car_tel.lat_e6;
+        gps.lon_e6       = car_tel.lon_e6;
+        gps.height_m     = car_tel.alt_m;
+        gps.speed_kmh    = car_tel.speed_kmh > 0 ? static_cast<uint32_t>(car_tel.speed_kmh) : 0U;
+        gps.heading_deg  = (car_tel.heading_deg >= 0) ? static_cast<uint32_t>(car_tel.heading_deg % 360) : 0U;
+        gps.fix          = 1U;
+        gps.hdop_x10     = 10U;
+        gps.vdop_x10     = 10U;
+        gps.sats_used    = 8U;
+        gps.timestamp_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
+        if (carlife_hu.send_car_gps(gps)) {
+            car_tel.last_gps_push_ms = now;
+        }
     };
-    input_cbs.on_car_gps = [&carlife_hu](const carlink::protocol::CarlifeCarGpsData& gps) {
-        carlife_hu.send_car_gps(gps);
+
+    input_cbs.on_car_speed = [&carlife_hu, &car_tel, &now_mono_ms](int32_t speed_kmh, uint64_t ts_ms) {
+        car_tel.speed_kmh = speed_kmh;
+        car_tel.last_most_speed_ms = now_mono_ms();
+        if (carlife_hu.send_car_speed(speed_kmh, ts_ms)) {
+            car_tel.last_speed_push_ms = car_tel.last_most_speed_ms;
+        }
+    };
+    input_cbs.on_car_gps = [&carlife_hu, &car_tel, &now_mono_ms](const carlink::protocol::CarlifeCarGpsData& gps) {
+        car_tel.last_most_gps_ms = now_mono_ms();
+        if (carlife_hu.send_car_gps(gps)) {
+            car_tel.last_gps_push_ms = car_tel.last_most_gps_ms;
+        }
     };
     input_cbs.on_car_gear = [&carlife_hu](int32_t cl_gear) {
         carlife_hu.send_car_gear(cl_gear);
@@ -450,6 +492,20 @@ int main(int argc, char** argv) {
             }
             std::fclose(ft);
         }
+        FILE* fg = std::fopen(carlink::kShmemGps, "r");
+        if (fg) {
+            int lat = 0, lon = 0, alt = -99999, hdg = -1;
+            if (std::fscanf(fg, "%d %d %d %d", &lat, &lon, &alt, &hdg) >= 2 && (lat != 0 || lon != 0)) {
+                car_tel.lat_e6 = lat;
+                car_tel.lon_e6 = lon;
+                if (alt > -500 && alt < 9000) car_tel.alt_m = alt;
+                if (hdg >= 0 && hdg < 360) car_tel.heading_deg = hdg;
+                car_tel.has_cds_gps = true;
+                std::printf("[DAEMON] Loaded cached BMW CDS GPS=(%.6f,%.6f) alt=%dm hdg=%d\n",
+                            lat / 1000000.0, lon / 1000000.0, car_tel.alt_m, car_tel.heading_deg);
+            }
+            std::fclose(fg);
+        }
     }
 
     std::printf("[DAEMON] Ready (v1.3.0 lightweight). IPC=%s | CarLife+7Ch=:17240..19440 | Beacon=:17239\n",
@@ -483,6 +539,23 @@ int main(int argc, char** argv) {
         video_renderer.on_timer_tick();
         bmw_audio.on_timer_tick();
         bmw_input.on_timer_tick();
+
+        // Fused 1Hz BMW CDS shark-fin+DR GPS & wheel-speed feed to CarLife+ when streaming
+        if (cfg.car_gps_speed_feed != 0 && carlife_hu.is_streaming()) {
+            const uint64_t now = now_mono_ms();
+            if (car_tel.has_cds_gps &&
+                (car_tel.last_most_gps_ms == 0 || (now - car_tel.last_most_gps_ms) > 2000ULL) &&
+                (car_tel.last_gps_push_ms == 0 || (now - car_tel.last_gps_push_ms) >= 1000ULL)) {
+                push_cds_gps_now();
+            }
+            if ((car_tel.has_cds_speed || car_tel.last_most_speed_ms > 0) &&
+                (car_tel.last_most_speed_ms == 0 || (now - car_tel.last_most_speed_ms) > 1500ULL) &&
+                (car_tel.last_speed_push_ms == 0 || (now - car_tel.last_speed_push_ms) >= 1000ULL)) {
+                if (carlife_hu.send_car_speed(car_tel.speed_kmh, static_cast<uint64_t>(std::time(nullptr)) * 1000ULL)) {
+                    car_tel.last_speed_push_ms = now;
+                }
+            }
+        }
         if (ret == 0) continue;
 
         // Accept ID6 HMI IPC connection
@@ -589,6 +662,42 @@ int main(int argc, char** argv) {
                     case carlink::IPC_CAR_TEMP: {
                         if (msg.arg0 >= -400 && msg.arg0 <= 850) {
                             bmw_input.set_cluster_ext_temp(msg.arg0);
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_GPS_POS: {
+                        if (msg.arg0 != 0 || msg.arg1 != 0) {
+                            car_tel.lat_e6 = msg.arg0;
+                            car_tel.lon_e6 = msg.arg1;
+                            car_tel.has_cds_gps = true;
+                            const uint64_t now = now_mono_ms();
+                            if (car_tel.last_gps_push_ms == 0 || (now - car_tel.last_gps_push_ms) >= 450ULL) {
+                                push_cds_gps_now();
+                            }
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_GPS_EXT: {
+                        if (msg.arg0 > -500 && msg.arg0 < 9000) {
+                            car_tel.alt_m = msg.arg0;
+                        }
+                        if (msg.arg1 >= 0 && msg.arg1 < 360) {
+                            car_tel.heading_deg = msg.arg1;
+                        }
+                        break;
+                    }
+                    case carlink::IPC_CAR_SPEED: {
+                        if (msg.arg0 >= 0 && msg.arg0 <= 350) {
+                            car_tel.speed_kmh = msg.arg0;
+                            car_tel.has_cds_speed = true;
+                            const uint64_t now = now_mono_ms();
+                            if (cfg.car_gps_speed_feed != 0 && carlife_hu.is_streaming() &&
+                                (car_tel.last_most_speed_ms == 0 || (now - car_tel.last_most_speed_ms) > 1500ULL) &&
+                                (car_tel.last_speed_push_ms == 0 || (now - car_tel.last_speed_push_ms) >= 450ULL)) {
+                                if (carlife_hu.send_car_speed(car_tel.speed_kmh, static_cast<uint64_t>(std::time(nullptr)) * 1000ULL)) {
+                                    car_tel.last_speed_push_ms = now;
+                                }
+                            }
                         }
                         break;
                     }

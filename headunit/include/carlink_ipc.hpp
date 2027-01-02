@@ -17,6 +17,7 @@ static const char* kShmemDayNight   = "/dev/shmem/nbt-carlink-daynight";
 static const char* kShmemFuel       = "/dev/shmem/nbt-carlink-fuel";
 static const char* kShmemBattery    = "/dev/shmem/nbt-carlink-battery";
 static const char* kShmemTemp       = "/dev/shmem/nbt-carlink-temp";
+static const char* kShmemGps        = "/dev/shmem/nbt-carlink-gps";
 
 // HMI <-> Daemon IPC opcodes (binary fixed header + payload over AF_UNIX)
 enum IpcOpcode : uint16_t {
@@ -43,6 +44,9 @@ enum IpcOpcode : uint16_t {
     IPC_CAR_FUEL           = 0x0403, // arg0: fuel_pct (0..100), arg1: range_km (or -1)
     IPC_CAR_BATTERY        = 0x0404, // arg0: 12V IBS battery SOC percent (0..100, BMW CDS sensors.battery)
     IPC_CAR_TEMP           = 0x0405, // arg0: exterior ambient temp in tenths of C (e.g. 225 = 22.5 C)
+    IPC_CAR_GPS_POS        = 0x0406, // arg0: lat_e6 (deg*1e6), arg1: lon_e6 (deg*1e6) from CDS navigation.GPSPosition
+    IPC_CAR_GPS_EXT        = 0x0407, // arg0: altitude_m (or -99999), arg1: heading_cw_deg (0..359 or -1) from CDS GPSExtendedInfo
+    IPC_CAR_SPEED          = 0x0408, // arg0: speed_kmh from CDS driving.speedActual (backup/complement to MOST 05/00 0x621)
 };
 
 enum KeyCode : int32_t {

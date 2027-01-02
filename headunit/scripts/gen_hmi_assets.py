@@ -29,7 +29,7 @@ ZH_CN = """100000=中文 (简体)
 14=打开 CarLife+
 15=开机自动启动
 16=关于
-17=NBT-CarLink v1.3.4 (GPL-3.0 免费开源): 修复停止服务时 SIGPIPE 重启、修正原车 WGS-84 GPS 格式与纯内存传感器状态快照\\n严禁倒卖或付费刷机，如付费购买即被骗！官方源：github.com/chooleys/nbt-car
+17=NBT-CarLink v1.3.5 (GPL-3.0 免费开源): 接入原车 CDS 鲨鱼鳍+惯导融合 GPS 与轮速，补全 CarLife+ 全部24个必填 GPS 字段并修正 WGS-84 格式，地库/隧道导航反哺真正生效\\n严禁倒卖或付费刷机，如付费购买即被骗！官方源：github.com/chooleys/nbt-car
 23=设置
 24=开机自动启动并全屏
 25=虚拟光标模式 (无触屏备用)
@@ -54,7 +54,7 @@ EN_US = """100000=English (US)
 14=Open CarLife+
 15=Start automatically
 16=About
-17=NBT-CarLink v1.3.4 (GPL-3.0 Free/Open-Source): Fix HmiMain3D SIGPIPE on daemon stop, WGS-84 GPS_FORMAT & RAM sensor snapshot\\nNOT FOR SALE - if you paid for this software, you were scammed! github.com/chooleys/nbt-car
+17=NBT-CarLink v1.3.5 (GPL-3.0 Free/Open-Source): Fuse BMW CDS shark-fin+DR GPS & wheel speed, complete all 24 required CarlifeCarGps fields with WGS-84 format=1 for tunnel/garage nav\\nNOT FOR SALE - if you paid for this software, you were scammed! github.com/chooleys/nbt-car
 23=Settings
 24=Auto start & fullscreen
 25=Virtual Cursor Mode
