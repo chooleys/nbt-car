@@ -6,6 +6,7 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -465,13 +466,31 @@ bool ensure_ipc_connected() {
 
 void send_ipc_event(carlink::IpcOpcode op, int32_t arg0 = 0, int32_t arg1 = 0) {
     if (!ensure_ipc_connected()) return;
+    // Guard HmiMain3D against SIGPIPE / hang if nbt-carlinkd restarted or exited:
+    // check peer status first and ALWAYS send with MSG_NOSIGNAL | MSG_DONTWAIT!
+    struct pollfd pfd;
+    pfd.fd      = g_ipc_fd;
+    pfd.events  = POLLOUT;
+    pfd.revents = 0;
+    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        ::close(g_ipc_fd);
+        g_ipc_fd = -1;
+        if (!ensure_ipc_connected()) return;
+    }
     carlink::IpcMessage msg;
     std::memset(&msg, 0, sizeof(msg));
     msg.magic  = carlink::kIpcMagic;
     msg.opcode = static_cast<uint16_t>(op);
     msg.arg0   = arg0;
     msg.arg1   = arg1;
-    if (::send(g_ipc_fd, &msg, sizeof(msg), 0) < 0) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    if (::send(g_ipc_fd, &msg, sizeof(msg), flags) < 0) {
         ::close(g_ipc_fd);
         g_ipc_fd = -1;
     }
@@ -587,17 +606,17 @@ void refresh_settings_ui(void* self) {
 
     char status[240];
     if (g_last_pf_msg[0] != '\0') {
-        std::snprintf(status, sizeof(status), "v1.3.3 | %s | %s | Key:%s",
+        std::snprintf(status, sizeof(status), "v1.3.4 | %s | %s | Key:%s",
                       running ? "ON" : "OFF",
                       g_last_pf_msg,
                       has_wfd ? wfd_pass : (has_ap ? pass : "-"));
     } else if (has_wfd) {
-        std::snprintf(status, sizeof(status), "v1.3.3 | %s | SSH:%s | Key: %s",
+        std::snprintf(status, sizeof(status), "v1.3.4 | %s | SSH:%s | Key: %s",
                       running ? "RUN" : "IDLE",
                       g_wifi_ssh ? "ON" : "OFF",
                       wfd_pass);
     } else {
-        std::snprintf(status, sizeof(status), "v1.3.3 | %s | SSH:%s | Wi-Fi: %s",
+        std::snprintf(status, sizeof(status), "v1.3.4 | %s | SSH:%s | Wi-Fi: %s",
                       running ? "RUN" : "IDLE",
                       g_wifi_ssh ? "ON" : "OFF",
                       has_ap ? ssid : "uap0/wfd0");
@@ -606,7 +625,7 @@ void refresh_settings_ui(void* self) {
 }
 
 void read_daemon_version(char* out_ver, size_t cap) {
-    std::snprintf(out_ver, cap, "%s", "1.3.3-id6-universal");
+    std::snprintf(out_ver, cap, "%s", "1.3.4-id6-universal");
     FILE* p = ::popen("/opt/carlink/nbt-carlinkd --version 2>/dev/null", "r");
     if (!p) return;
     char line[160] = "";
@@ -630,7 +649,7 @@ void read_daemon_version(char* out_ver, size_t cap) {
 void refresh_about_ui(void* self, bool quick_seed = false) {
     char ver[64] = "";
     if (quick_seed) {
-        std::snprintf(ver, sizeof(ver), "%s", "1.3.3-id6-universal");
+        std::snprintf(ver, sizeof(ver), "%s", "1.3.4-id6-universal");
     } else {
         read_daemon_version(ver, sizeof(ver));
     }
@@ -642,7 +661,7 @@ void refresh_about_ui(void* self, bool quick_seed = false) {
 
     char line1[128], line2[128], line3[128], line4[128];
     std::snprintf(line1, sizeof(line1), "Version: v%s (QNX 6.5.0 ARMv7)", ver);
-    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.3 | Status: %s",
+    std::snprintf(line2, sizeof(line2), "HMI Plugin: v1.3.4 | Status: %s",
                   streaming ? "STREAMING" : (running ? "RUNNING" : "STOPPED"));
     std::snprintf(line3, sizeof(line3), "Wi-Fi: DIRECT-03 | Key: %s",
                   has_wfd ? wfd_pass : "(see app)");

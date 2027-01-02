@@ -123,7 +123,7 @@ fi
 
 cat > "${APK_ASSETS_DIR}/bundle-meta.json" <<EOF
 {
-  "version": "1.3.3-id6-universal",
+  "version": "1.3.4-id6-universal",
   "target": "qnx650-armv7le-hu-omap",
   "compiled": true,
   "signed": ${SIGNED_FLAG},

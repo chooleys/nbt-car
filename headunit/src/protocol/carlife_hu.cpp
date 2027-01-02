@@ -685,6 +685,12 @@ struct CarlifeHuServer::Impl {
     int                 last_night_mode; // -1=unknown, 0=day, 1=night
     uint32_t            gps_tx_logged;
     uint32_t            speed_tx_logged;
+    std::string         diag_md_feat;
+    std::string         diag_rx_10031;
+    std::string         diag_rx_10033;
+    std::string         diag_last_gps;
+    int32_t             diag_last_speed;
+    uint64_t            diag_sensor_write_ms;
     uint32_t            unclassified_cmd_logged;
     uint32_t            unclassified_data_logged;
     uint32_t            nav_pb_logged;
@@ -736,6 +742,8 @@ struct CarlifeHuServer::Impl {
           last_night_mode(-1),
           gps_tx_logged(0),
           speed_tx_logged(0),
+          diag_last_speed(-1),
+          diag_sensor_write_ms(0),
           unclassified_cmd_logged(0),
           unclassified_data_logged(0),
           nav_pb_logged(0),
@@ -1117,6 +1125,37 @@ struct CarlifeHuServer::Impl {
         std::printf("[CARLIFE-SUB] Requested all mobile info modules 0..8 (%s)\n", why);
     }
 
+    void write_sensor_shmem_snapshot(bool force = false) {
+        // Pure RAM (/dev/shmem) lightweight status snapshot (0 disk I/O) so SSH can inspect
+        // whether OPPO Car+ subscribed to 0x10031/0x10033 and whether MOST GPS/Speed frames are flowing
+        // WITHOUT ever restarting nbt-carlinkd.
+        uint64_t now_s = static_cast<uint64_t>(std::time(nullptr));
+        if (!force && diag_sensor_write_ms != 0 && (now_s - diag_sensor_write_ms) < 5ULL) {
+            return;
+        }
+        diag_sensor_write_ms = now_s;
+        FILE* fp = std::fopen("/dev/shmem/nbt-carlink-sensor", "w");
+        if (!fp) return;
+        std::fprintf(fp,
+                     "feed_enabled=%d\n"
+                     "handshake_done=%d\n"
+                     "md_feat_10051=%s\n"
+                     "rx_10031=%s\n"
+                     "rx_10033=%s\n"
+                     "tx_speed_cnt=%u last_speed_kmh=%d\n"
+                     "tx_gps_cnt=%u last_gps=%s\n",
+                     sensor_feed_enabled ? 1 : 0,
+                     handshake_done ? 1 : 0,
+                     diag_md_feat.empty() ? "(none)" : diag_md_feat.c_str(),
+                     diag_rx_10031.empty() ? "(none)" : diag_rx_10031.c_str(),
+                     diag_rx_10033.empty() ? "(none)" : diag_rx_10033.c_str(),
+                     static_cast<unsigned>(speed_tx_logged),
+                     static_cast<int>(diag_last_speed),
+                     static_cast<unsigned>(gps_tx_logged),
+                     diag_last_gps.empty() ? "(none)" : diag_last_gps.c_str());
+        std::fclose(fp);
+    }
+
     void handle_car_data_subscribe_req(const std::vector<uint8_t>& body) {
         std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
         // Phone sends 0x10031 CarlifeVehicleInfoList: {1: cnt, 2: repeated {1: moduleID, 2: flag, 3: freq, 4: supportFlag}}
@@ -1179,6 +1218,8 @@ struct CarlifeHuServer::Impl {
             desc += b;
         }
         std::printf("[CARLIFE-SENSOR] 0x10031 phone sensor query -> 0x18032 DONE [%s]\n", desc.c_str());
+        diag_rx_10031 = desc.empty() ? "(empty)" : desc;
+        write_sensor_shmem_snapshot(true);
         send_cmd_reply(kMsgCarDataSubDone, resp, "CAR_DATA_SUBSCRIBE_DONE");
     }
 
@@ -1400,8 +1441,10 @@ struct CarlifeHuServer::Impl {
 
         case kRxCarDataSubStart: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            diag_rx_10033 = pb_debug_dump(plain.data(), plain.size());
+            write_sensor_shmem_snapshot(true);
             std::printf("[CARLIFE-SENSOR] 0x10033 CAR_DATA_SUBSCRIBE_START pb=%s\n",
-                        pb_debug_dump(plain.data(), plain.size()).c_str());
+                        diag_rx_10033.c_str());
             break;
         }
 
@@ -1414,9 +1457,11 @@ struct CarlifeHuServer::Impl {
 
         case kRxFeatureConfigReq: {
             std::vector<uint8_t> plain = cmd_decrypt_if_needed(body);
+            diag_md_feat = pb_debug_dump(plain.data(), plain.size());
+            write_sensor_shmem_snapshot(true);
             std::printf("[CARLIFE-CMD] 0x10051 MD_FEATURE_CONFIG plain(%uB)=%s\n",
                         static_cast<unsigned>(plain.size()),
-                        pb_debug_dump(plain.data(), plain.size()).c_str());
+                        diag_md_feat.c_str());
             break;
         }
 
@@ -1628,13 +1673,14 @@ struct CarlifeHuServer::Impl {
             pb_str(e3, 1, "VEHICLE_GPS");
             pb_u32(e3, 2, sensor_feed_enabled ? 1U : 0U);
             pb_str(e4, 1, "GPS_FORMAT");
-            pb_u32(e4, 2, 1);
+            pb_u32(e4, 2, 0); // 0 = WGS-84 (native BMW shark-fin GPS datum)
             pb_u32(feat, 1, 4);
             pb_bytes(feat, 2, e1.data(), e1.size());
             pb_bytes(feat, 2, e2.data(), e2.size());
             pb_bytes(feat, 2, e3.data(), e3.size());
             pb_bytes(feat, 2, e4.data(), e4.size());
             send_cmd_reply(kMsgCapability, feat, "FEATURE_CONFIG");
+            write_sensor_shmem_snapshot(true);
             break;
         }
 
@@ -2669,6 +2715,8 @@ bool CarlifeHuServer::send_car_speed(int32_t speed_kmh, uint64_t timestamp_ms) {
                     speed_kmh, enc ? "AES" : "plain", ok ? "OK" : "FAIL");
     }
     ++impl_->speed_tx_logged;
+    impl_->diag_last_speed = speed_kmh;
+    impl_->write_sensor_shmem_snapshot(impl_->speed_tx_logged <= 2U);
     return ok;
 }
 
@@ -2706,6 +2754,14 @@ bool CarlifeHuServer::send_car_gps(const CarlifeCarGpsData& gps) {
                     enc ? "AES" : "plain", ok ? "OK" : "FAIL");
     }
     ++impl_->gps_tx_logged;
+    {
+        char gb[128];
+        std::snprintf(gb, sizeof(gb), "%.6f,%.6f alt=%dm spd=%ukm/h hdg=%u fix=%u sats=%u",
+                      gps.lat_e6 / 1000000.0, gps.lon_e6 / 1000000.0, gps.height_m,
+                      gps.speed_kmh, gps.heading_deg, gps.fix, gps.sats_used);
+        impl_->diag_last_gps = gb;
+        impl_->write_sensor_shmem_snapshot(impl_->gps_tx_logged <= 2U);
+    }
     return ok;
 }
 
